@@ -522,6 +522,10 @@ pub enum PaletteItem {
     Utilization,
     Kind(KindRef),
     Context(String),
+    KubeContext {
+        name: String,
+        namespace: Option<String>,
+    },
     SetClusterEnv,
     ScanIssues,
     ReloadKubeconfig,
@@ -543,6 +547,10 @@ impl PaletteItem {
                 }
             }
             PaletteItem::Context(c) => format!("Cluster: {c}"),
+            PaletteItem::KubeContext { name, namespace } => match namespace {
+                Some(ns) => format!("Context: {name} (ns: {ns})"),
+                None => format!("Context: {name}"),
+            },
             PaletteItem::SetClusterEnv => "Action: Change cluster environment".into(),
             PaletteItem::ScanIssues => "Action: Scan all resources for issues".into(),
             PaletteItem::ReloadKubeconfig => "Action: Reload kubeconfig".into(),
@@ -932,6 +940,14 @@ impl App {
         self.save_view_state();
     }
 
+    pub fn open_context(&mut self, name: String, namespace: Option<String>) {
+        self.active_namespace = namespace.clone();
+        self.open_single_cluster(name.clone());
+        if let Some(ns) = namespace {
+            self.set_toast(format!("Switched to context {name} (ns: {ns})"), false);
+        }
+    }
+
     pub fn toggle_cluster_multi(&mut self, ctx: String) {
         if let Some(pos) = self.selected_contexts.iter().position(|c| c == &ctx) {
             if self.selected_contexts.len() > 1 {
@@ -1175,6 +1191,10 @@ impl App {
         }
         for c in &self.contexts {
             items.push(PaletteItem::Context(c.name.clone()));
+            items.push(PaletteItem::KubeContext {
+                name: c.name.clone(),
+                namespace: c.namespace.clone(),
+            });
         }
         items.push(PaletteItem::SetClusterEnv);
         items.push(PaletteItem::ScanIssues);
@@ -1719,8 +1739,12 @@ impl App {
             }
             KeyCode::Char(c @ '1'..='9') => {
                 let idx = (c as usize) - ('1' as usize);
-                if let Some(ctx) = self.contexts.get(idx).map(|x| x.name.clone()) {
-                    self.open_single_cluster(ctx);
+                if let Some((name, ns)) = self
+                    .contexts
+                    .get(idx)
+                    .map(|x| (x.name.clone(), x.namespace.clone()))
+                {
+                    self.open_context(name, ns);
                 }
                 return;
             }
@@ -1877,8 +1901,12 @@ impl App {
                 if self.sidebar_cursor == 0 {
                     self.screen = Screen::Overview;
                     self.focus = Focus::Main;
-                } else if let Some(ctx) = self.contexts.get(self.sidebar_cursor - 1).map(|c| c.name.clone()) {
-                    self.open_single_cluster(ctx);
+                } else if let Some((name, ns)) = self
+                    .contexts
+                    .get(self.sidebar_cursor - 1)
+                    .map(|c| (c.name.clone(), c.namespace.clone()))
+                {
+                    self.open_context(name, ns);
                 }
             }
             KeyCode::Char(' ') | KeyCode::Char('m') => {
@@ -2637,6 +2665,9 @@ impl App {
                             }
                             PaletteItem::Context(ctx) => {
                                 self.open_single_cluster(ctx);
+                            }
+                            PaletteItem::KubeContext { name, namespace } => {
+                                self.open_context(name, namespace);
                             }
                             PaletteItem::SetClusterEnv => {
                                 if let Some(ctx) = self.focused_context() {
@@ -4204,7 +4235,12 @@ mod tests {
             .collect();
         assert_eq!(
             single_labels,
-            vec!["Cluster: Internal", "Cluster: prod-internal"]
+            vec![
+                "Cluster: Internal",
+                "Context: Internal",
+                "Cluster: prod-internal",
+                "Context: prod-internal",
+            ]
         );
     }
 
@@ -4838,5 +4874,52 @@ mod tests {
                 ..
             }) if c == "access-logs"
         ));
+    }
+
+    #[tokio::test]
+    async fn palette_context_switches_cluster_and_default_namespace() {
+        let mut app = test_app();
+        app.contexts = vec![
+            crate::core::kubeconfig::ContextInfo {
+                name: "prod-ctx".into(),
+                cluster: "prod-cluster".into(),
+                user: None,
+                namespace: Some("payments".into()),
+                server: None,
+                source: "test".into(),
+                is_current: false,
+            },
+            crate::core::kubeconfig::ContextInfo {
+                name: "dev-ctx".into(),
+                cluster: "dev-cluster".into(),
+                user: None,
+                namespace: None,
+                server: None,
+                source: "test".into(),
+                is_current: true,
+            },
+        ];
+
+        let items = app.palette_items("context prod");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].label(), "Context: prod-ctx (ns: payments)");
+
+        app.modal = Modal::CommandPalette {
+            query: "context prod".into(),
+            selected: 0,
+        };
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.selected_contexts, vec!["prod-ctx".to_string()]);
+        assert_eq!(app.active_namespace.as_deref(), Some("payments"));
+        assert_eq!(app.screen, Screen::Resources);
+
+        // Switching to a context without a default namespace clears active_namespace
+        app.modal = Modal::CommandPalette {
+            query: "context dev".into(),
+            selected: 0,
+        };
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.selected_contexts, vec!["dev-ctx".to_string()]);
+        assert_eq!(app.active_namespace, None);
     }
 }

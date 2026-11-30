@@ -151,7 +151,7 @@ fn render_sidebar(f: &mut Frame, app: &App, area: Rect) {
     let focused = app.focus == Focus::Sidebar;
     let border_color = if focused { ACCENT } else { DIM };
     let block = Block::default()
-        .title(" Clusters ")
+        .title(" Contexts ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border_color));
 
