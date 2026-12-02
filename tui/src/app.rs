@@ -570,6 +570,9 @@ pub enum Modal {
         lines: Vec<String>,
         fullscreen: bool,
         scroll: usize,
+        search_active: bool,
+        search_text: String,
+        search_match: Option<usize>,
         loading: bool,
         error: Option<String>,
     },
@@ -2770,6 +2773,9 @@ impl App {
             lines: Vec::new(),
             fullscreen: false,
             scroll: 0,
+            search_active: false,
+            search_text: String::new(),
+            search_match: None,
             loading: true,
             error: None,
         };
@@ -3420,38 +3426,46 @@ impl App {
                 lines,
                 fullscreen,
                 scroll,
+                search_active,
+                search_text,
+                search_match,
                 ..
-            } => match key.code {
-                KeyCode::Esc | KeyCode::Char('q') => self.modal = Modal::None,
-                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if *scroll + 1 < lines.len() {
-                        *scroll += 1;
+            } => {
+                if handle_viewer_search_key(key, lines, scroll, search_active, search_text, search_match) {
+                    return;
+                }
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => self.modal = Modal::None,
+                    KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if *scroll + 1 < lines.len() {
+                            *scroll += 1;
+                        }
                     }
-                }
-                KeyCode::PageUp => *scroll = scroll.saturating_sub(20),
-                KeyCode::PageDown => {
-                    if !lines.is_empty() {
-                        *scroll = (*scroll + 20).min(lines.len() - 1);
+                    KeyCode::PageUp => *scroll = scroll.saturating_sub(20),
+                    KeyCode::PageDown => {
+                        if !lines.is_empty() {
+                            *scroll = (*scroll + 20).min(lines.len() - 1);
+                        }
                     }
-                }
-                KeyCode::Char('g') => *scroll = 0,
-                KeyCode::Char('G') => {
-                    if !lines.is_empty() {
-                        *scroll = lines.len() - 1;
+                    KeyCode::Char('g') => *scroll = 0,
+                    KeyCode::Char('G') => {
+                        if !lines.is_empty() {
+                            *scroll = lines.len() - 1;
+                        }
                     }
+                    KeyCode::Char('z') => {
+                        *fullscreen = !*fullscreen;
+                    }
+                    KeyCode::Char('c') => {
+                        let text = lines.join("\n");
+                        let msg = format!("Copied {} {} describe output", kind.kind, name);
+                        copy_to_clipboard(&text);
+                        self.set_toast(msg, false);
+                    }
+                    _ => {}
                 }
-                KeyCode::Char('z') => {
-                    *fullscreen = !*fullscreen;
-                }
-                KeyCode::Char('c') => {
-                    let text = lines.join("\n");
-                    let msg = format!("Copied {} {} describe output", kind.kind, name);
-                    copy_to_clipboard(&text);
-                    self.set_toast(msg, false);
-                }
-                _ => {}
-            },
+            }
             Modal::YamlViewer {
                 context,
                 kind,
@@ -3468,56 +3482,11 @@ impl App {
                 search_match,
                 ..
             } => {
-                if *search_active {
-                    match key.code {
-                        KeyCode::Esc => {
-                            *search_active = false;
-                            search_text.clear();
-                            *search_match = None;
-                        }
-                        KeyCode::Enter => {
-                            *search_active = false;
-                        }
-                        KeyCode::Backspace => {
-                            search_text.pop();
-                            let mut unused_follow = false;
-                            jump_log_search(lines, "", search_text, *scroll, true, search_match, scroll, &mut unused_follow);
-                        }
-                        KeyCode::Char(ch) => {
-                            search_text.push(ch);
-                            let mut unused_follow = false;
-                            jump_log_search(lines, "", search_text, *scroll, true, search_match, scroll, &mut unused_follow);
-                        }
-                        _ => {}
-                    }
+                if handle_viewer_search_key(key, lines, scroll, search_active, search_text, search_match) {
                     return;
                 }
                 match key.code {
-                    KeyCode::Esc => {
-                        if !search_text.is_empty() {
-                            search_text.clear();
-                            *search_match = None;
-                        } else {
-                            self.modal = Modal::None;
-                        }
-                    }
-                    KeyCode::Char('q') => self.modal = Modal::None,
-                    KeyCode::Char('/') => {
-                        *search_active = true;
-                    }
-                    KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        *search_active = true;
-                    }
-                    KeyCode::Char('n') if !search_text.trim().is_empty() => {
-                        let from = search_match.map(|i| i + 1).unwrap_or(*scroll);
-                        let mut unused_follow = false;
-                        jump_log_search(lines, "", search_text, from, true, search_match, scroll, &mut unused_follow);
-                    }
-                    KeyCode::Char('N') if !search_text.trim().is_empty() => {
-                        let from = search_match.unwrap_or(*scroll);
-                        let mut unused_follow = false;
-                        jump_log_search(lines, "", search_text, from, false, search_match, scroll, &mut unused_follow);
-                    }
+                    KeyCode::Esc | KeyCode::Char('q') => self.modal = Modal::None,
                     KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
                     KeyCode::Down | KeyCode::Char('j') => {
                         if *scroll + 1 < lines.len() {
@@ -4266,6 +4235,68 @@ impl App {
                 self.tx.clone(),
             ),
         }
+    }
+}
+
+fn handle_viewer_search_key(
+    key: KeyEvent,
+    lines: &[String],
+    scroll: &mut usize,
+    search_active: &mut bool,
+    search_text: &mut String,
+    search_match: &mut Option<usize>,
+) -> bool {
+    if *search_active {
+        match key.code {
+            KeyCode::Esc => {
+                *search_active = false;
+                search_text.clear();
+                *search_match = None;
+            }
+            KeyCode::Enter => {
+                *search_active = false;
+            }
+            KeyCode::Backspace => {
+                search_text.pop();
+                let mut unused_follow = false;
+                jump_log_search(lines, "", search_text, *scroll, true, search_match, scroll, &mut unused_follow);
+            }
+            KeyCode::Char(ch) => {
+                search_text.push(ch);
+                let mut unused_follow = false;
+                jump_log_search(lines, "", search_text, *scroll, true, search_match, scroll, &mut unused_follow);
+            }
+            _ => {}
+        }
+        return true;
+    }
+    match key.code {
+        KeyCode::Esc if !search_text.is_empty() => {
+            search_text.clear();
+            *search_match = None;
+            true
+        }
+        KeyCode::Char('/') => {
+            *search_active = true;
+            true
+        }
+        KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            *search_active = true;
+            true
+        }
+        KeyCode::Char('n') if !search_text.trim().is_empty() => {
+            let from = search_match.map(|i| i + 1).unwrap_or(*scroll);
+            let mut unused_follow = false;
+            jump_log_search(lines, "", search_text, from, true, search_match, scroll, &mut unused_follow);
+            true
+        }
+        KeyCode::Char('N') if !search_text.trim().is_empty() => {
+            let from = search_match.unwrap_or(*scroll);
+            let mut unused_follow = false;
+            jump_log_search(lines, "", search_text, from, false, search_match, scroll, &mut unused_follow);
+            true
+        }
+        _ => false,
     }
 }
 
@@ -6063,6 +6094,88 @@ mod tests {
         assert!(matches!(
             app.modal,
             Modal::YamlViewer {
+                ref search_text,
+                search_match: None,
+                ..
+            } if search_text.is_empty()
+        ));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[tokio::test]
+    async fn describe_viewer_search_jumps_next_prev_and_esc_clears() {
+        let mut app = test_app();
+        app.modal = Modal::DescribeViewer {
+            context: "ctx".into(),
+            kind: KindRef {
+                group: "".into(),
+                version: "v1".into(),
+                kind: "Pod".into(),
+                plural: "pods".into(),
+                namespaced: true,
+                verbs: Vec::new(),
+            },
+            namespace: Some("default".into()),
+            name: "web-0".into(),
+            lines: vec![
+                "Name:         web-0".into(),
+                "Namespace:    default".into(),
+                "Containers:".into(),
+                "  app:".into(),
+                "    Image:    nginx:1.25".into(),
+                "    Port:     80/TCP".into(),
+                "  sidecar:".into(),
+                "    Image:    envoy:latest".into(),
+            ],
+            fullscreen: false,
+            scroll: 0,
+            search_active: false,
+            search_text: String::new(),
+            search_match: None,
+            loading: false,
+            error: None,
+        };
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('/')));
+        for ch in "image".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(
+            app.modal,
+            Modal::DescribeViewer {
+                search_active: false,
+                search_match: Some(4),
+                scroll: 4,
+                ..
+            }
+        ));
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('n')));
+        assert!(matches!(
+            app.modal,
+            Modal::DescribeViewer {
+                search_match: Some(7),
+                scroll: 7,
+                ..
+            }
+        ));
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('N')));
+        assert!(matches!(
+            app.modal,
+            Modal::DescribeViewer {
+                search_match: Some(4),
+                scroll: 4,
+                ..
+            }
+        ));
+
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(matches!(
+            app.modal,
+            Modal::DescribeViewer {
                 ref search_text,
                 search_match: None,
                 ..

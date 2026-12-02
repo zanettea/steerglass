@@ -809,20 +809,50 @@ fn render_modal(f: &mut Frame, app: &App) {
             lines,
             fullscreen,
             scroll,
+            search_active,
+            search_text,
+            search_match,
             loading,
             error,
             ..
         } => {
             let title = format!(
-                " Describe: {context} / {} / {name} (j/k scroll, c copy, z full, Esc close) ",
+                " Describe: {context} / {} / {name} (/ search, n/N, j/k scroll, c copy, z full, Esc close) ",
                 kind.kind
             );
+            let sq = search_text.trim().to_lowercase();
+            let render_describe_lines = |height: usize| -> Vec<Line<'_>> {
+                lines
+                    .iter()
+                    .enumerate()
+                    .skip(*scroll)
+                    .take(height)
+                    .map(|(idx, l)| {
+                        if !sq.is_empty() {
+                            let bg = if *search_match == Some(idx) {
+                                Color::LightCyan
+                            } else {
+                                Color::Cyan
+                            };
+                            highlight_log_match(l, &sq, bg)
+                        } else {
+                            color_describe_line(l)
+                        }
+                    })
+                    .collect()
+            };
+            let show_search = *search_active || !search_text.is_empty();
             if *fullscreen {
                 let area = f.area();
                 f.render_widget(Clear, area);
+                let constraints = if show_search {
+                    vec![Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)]
+                } else {
+                    vec![Constraint::Length(1), Constraint::Min(1)]
+                };
                 let chunks = Layout::default()
                     .direction(Direction::Vertical)
-                    .constraints([Constraint::Length(1), Constraint::Min(1)])
+                    .constraints(constraints)
                     .split(area);
                 f.render_widget(
                     Paragraph::new(Line::from(Span::styled(
@@ -831,24 +861,27 @@ fn render_modal(f: &mut Frame, app: &App) {
                     ))),
                     chunks[0],
                 );
+                let body_area = if show_search {
+                    f.render_widget(
+                        Paragraph::new(build_viewer_search_line(search_text, *search_active, *search_match)),
+                        chunks[1],
+                    );
+                    chunks[2]
+                } else {
+                    chunks[1]
+                };
                 if *loading {
-                    f.render_widget(Paragraph::new("Running kubectl describe..."), chunks[1]);
+                    f.render_widget(Paragraph::new("Running kubectl describe..."), body_area);
                 } else if let Some(err) = error {
                     f.render_widget(
                         Paragraph::new(err.as_str())
                             .style(Style::default().fg(Color::Red))
                             .wrap(Wrap { trim: false }),
-                        chunks[1],
+                        body_area,
                     );
                 } else {
-                    let inner_h = chunks[1].height as usize;
-                    let visible: Vec<Line> = lines
-                        .iter()
-                        .skip(*scroll)
-                        .take(inner_h)
-                        .map(|l| color_describe_line(l))
-                        .collect();
-                    f.render_widget(Paragraph::new(visible), chunks[1]);
+                    let inner_h = body_area.height as usize;
+                    f.render_widget(Paragraph::new(render_describe_lines(inner_h)), body_area);
                 }
             } else {
                 let area = centered_rect(88, 86, f.area());
@@ -868,15 +901,22 @@ fn render_modal(f: &mut Frame, app: &App) {
                             .wrap(Wrap { trim: false }),
                         area,
                     );
+                } else if show_search {
+                    let inner = block.inner(area);
+                    f.render_widget(block, area);
+                    let chunks = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([Constraint::Length(1), Constraint::Min(1)])
+                        .split(inner);
+                    f.render_widget(
+                        Paragraph::new(build_viewer_search_line(search_text, *search_active, *search_match)),
+                        chunks[0],
+                    );
+                    let inner_h = chunks[1].height as usize;
+                    f.render_widget(Paragraph::new(render_describe_lines(inner_h)), chunks[1]);
                 } else {
                     let inner_h = area.height.saturating_sub(2) as usize;
-                    let visible: Vec<Line> = lines
-                        .iter()
-                        .skip(*scroll)
-                        .take(inner_h)
-                        .map(|l| color_describe_line(l))
-                        .collect();
-                    f.render_widget(Paragraph::new(visible).block(block), area);
+                    f.render_widget(Paragraph::new(render_describe_lines(inner_h)).block(block), area);
                 }
             }
         }
@@ -928,23 +968,6 @@ fn render_modal(f: &mut Frame, app: &App) {
                     .collect()
             };
             let show_search = *search_active || !search_text.is_empty();
-            let build_search_line = || -> Line<'static> {
-                let mut spans = vec![
-                    Span::styled(" Search: ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
-                    Span::styled(search_text.clone(), Style::default().fg(Color::Cyan)),
-                ];
-                if *search_active {
-                    spans.push(Span::styled("▌", Style::default().fg(Color::Cyan)));
-                } else if !sq.is_empty() && search_match.is_none() {
-                    spans.push(Span::styled("  (no match)", Style::default().fg(Color::Red)));
-                } else if let Some(idx) = search_match {
-                    spans.push(Span::styled(
-                        format!("  (line {}, n/N next/prev, Esc clear)", idx + 1),
-                        Style::default().fg(DIM),
-                    ));
-                }
-                Line::from(spans)
-            };
 
             if *fullscreen {
                 let area = f.area();
@@ -966,7 +989,10 @@ fn render_modal(f: &mut Frame, app: &App) {
                     chunks[0],
                 );
                 let body_area = if show_search {
-                    f.render_widget(Paragraph::new(build_search_line()), chunks[1]);
+                    f.render_widget(
+                        Paragraph::new(build_viewer_search_line(search_text, *search_active, *search_match)),
+                        chunks[1],
+                    );
                     chunks[2]
                 } else {
                     chunks[1]
@@ -1009,7 +1035,10 @@ fn render_modal(f: &mut Frame, app: &App) {
                         .direction(Direction::Vertical)
                         .constraints([Constraint::Length(1), Constraint::Min(1)])
                         .split(inner);
-                    f.render_widget(Paragraph::new(build_search_line()), chunks[0]);
+                    f.render_widget(
+                        Paragraph::new(build_viewer_search_line(search_text, *search_active, *search_match)),
+                        chunks[0],
+                    );
                     let inner_h = chunks[1].height as usize;
                     f.render_widget(Paragraph::new(render_yaml_lines(inner_h)), chunks[1]);
                 } else {
@@ -2252,6 +2281,25 @@ fn render_logs_body(
         p = p.block(b);
     }
     f.render_widget(p, area);
+}
+
+fn build_viewer_search_line(search_text: &str, search_active: bool, search_match: Option<usize>) -> Line<'static> {
+    let sq = search_text.trim();
+    let mut spans = vec![
+        Span::styled(" Search: ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+        Span::styled(search_text.to_string(), Style::default().fg(Color::Cyan)),
+    ];
+    if search_active {
+        spans.push(Span::styled("▌", Style::default().fg(Color::Cyan)));
+    } else if !sq.is_empty() && search_match.is_none() {
+        spans.push(Span::styled("  (no match)", Style::default().fg(Color::Red)));
+    } else if let Some(idx) = search_match {
+        spans.push(Span::styled(
+            format!("  (line {}, n/N next/prev, Esc clear)", idx + 1),
+            Style::default().fg(DIM),
+        ));
+    }
+    Line::from(spans)
 }
 
 fn highlight_log_match(line: &str, query_lower: &str, bg: Color) -> Line<'static> {
