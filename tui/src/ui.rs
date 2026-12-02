@@ -650,8 +650,11 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
     let keys = match app.screen {
         Screen::Overview => "0 Overview  1-9 Cluster  J/K Move  e Env  u Usage  Tab Sidebar  o Pane  Enter Open  Space Multi  s Scan  : Palette  ? Help  q Quit",
         Screen::Resources => {
-            if matches!(app.active_kind.kind.as_str(), "Deployment" | "StatefulSet") {
-                ":/Ctrl+K Palette  / Filter  n Namespace  [/] Kind  Enter/p/→ Pods  y YAML  c Containers  l Logs  s Shell  X Debug  F Forward  ? Help  q Quit"
+            if matches!(
+                app.active_kind.kind.as_str(),
+                "Deployment" | "StatefulSet" | "DaemonSet" | "Job" | "CronJob"
+            ) {
+                ":/Ctrl+K Palette  / Filter  n Namespace  [/] Kind  Enter/→ Pods  y YAML  c Containers  l Logs  s Shell  X Debug  F Forward  ? Help  q Quit"
             } else if app.active_kind.kind == "Pod" {
                 ":/Ctrl+K Palette  / Filter  n Namespace  [/] Kind  Enter/c Containers  y YAML  d Describe  l Logs  s Shell  X Debug  F Forward  D/Del Delete  ? Help  q Quit"
             } else {
@@ -690,7 +693,7 @@ fn render_modal(f: &mut Frame, app: &App) {
                 Line::from("  /            Filter table (supports status:bad, status:error, status:warn)"),
                 Line::from("  A (Shift+A)  Sort by Age (newest first / oldest first / name)"),
                 Line::from("  j / k / ↑ /↓ Navigate rows (g/G top/bottom, PgUp/PgDn)"),
-                Line::from("  Enter        Containers (Pod) / Controlled Pods (Deployment, StatefulSet) / YAML (others)"),
+                Line::from("  Enter        Containers (Pod) / Controlled Pods (Deploy, Sts, Ds, Job, CronJob) / YAML (others)"),
                 Line::from("  y            View YAML (/ or Ctrl+F: search, n/N: next/prev, m: managedFields, x/i: decode/interpret, c: copy, z: full)"),
                 Line::from("  H (Shift+H)  Revision history & diff (Deployment, StatefulSet, DaemonSet)"),
                 Line::from("  d            Describe selected resource (kubectl describe)"),
@@ -703,7 +706,7 @@ fn render_modal(f: &mut Frame, app: &App) {
                 Line::from("  s            Shell (kubectl exec -it on Pod, Deployment, StatefulSet) / Overview: full scan"),
                 Line::from("  X (Shift+X)  Debug container (kubectl debug on Pod, Node, Deployment, StatefulSet)"),
                 Line::from("  F (Shift+F)  Port-forward (Pod, Service, Deployment, StatefulSet)"),
-                Line::from("  p / →        Navigate to controlled Pods (Deployment, StatefulSet)"),
+                Line::from("  p / →        Navigate to controlled Pods (Deploy, Sts, Ds, Job; → for CronJob)"),
                 Line::from("  r            Rollout Restart (Deployment/StatefulSet/DaemonSet)"),
                 Line::from("  S            Scale replicas (Deployment/StatefulSet/ReplicaSet)"),
                 Line::from("  c / p        Node Cordon/Uncordon  |  CronJob Suspend/Resume"),

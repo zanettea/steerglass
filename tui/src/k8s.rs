@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use futures::{AsyncBufReadExt, StreamExt};
 use k8s_openapi::api::apps::v1::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
+use k8s_openapi::api::batch::v1::{CronJob, Job};
 use k8s_openapi::api::core::v1::{Namespace, Node, Pod, Service};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
 use kube::Client;
@@ -1552,24 +1553,78 @@ async fn resolve_workload_selector(
     kind: &str,
     name: &str,
 ) -> Result<String> {
-    let sel = match kind {
+    match kind {
         "Deployment" => {
             let dep = Api::<Deployment>::namespaced(client.clone(), namespace)
                 .get(name)
                 .await?;
-            dep.spec.map(|s| s.selector)
+            dep.spec
+                .map(|s| s.selector)
+                .as_ref()
+                .and_then(label_selector_string)
+                .ok_or_else(|| Error::msg(format!("{kind}/{name} has no pod selector")))
         }
         "StatefulSet" => {
             let sts = Api::<StatefulSet>::namespaced(client.clone(), namespace)
                 .get(name)
                 .await?;
-            sts.spec.map(|s| s.selector)
+            sts.spec
+                .map(|s| s.selector)
+                .as_ref()
+                .and_then(label_selector_string)
+                .ok_or_else(|| Error::msg(format!("{kind}/{name} has no pod selector")))
         }
-        _ => return Err(Error::msg(format!("unsupported workload kind {kind}"))),
-    };
-    sel.as_ref()
-        .and_then(label_selector_string)
-        .ok_or_else(|| Error::msg(format!("{kind}/{name} has no pod selector")))
+        "DaemonSet" => {
+            let ds = Api::<DaemonSet>::namespaced(client.clone(), namespace)
+                .get(name)
+                .await?;
+            ds.spec
+                .map(|s| s.selector)
+                .as_ref()
+                .and_then(label_selector_string)
+                .ok_or_else(|| Error::msg(format!("{kind}/{name} has no pod selector")))
+        }
+        "Job" => {
+            let job = Api::<Job>::namespaced(client.clone(), namespace)
+                .get(name)
+                .await?;
+            let sel = job
+                .spec
+                .and_then(|s| s.selector)
+                .as_ref()
+                .and_then(label_selector_string)
+                .unwrap_or_else(|| format!("batch.kubernetes.io/job-name={name}"));
+            Ok(sel)
+        }
+        "CronJob" => {
+            let cj = Api::<CronJob>::namespaced(client.clone(), namespace)
+                .get(name)
+                .await?;
+            let cj_uid = cj.metadata.uid.as_deref();
+            let jobs = Api::<Job>::namespaced(client.clone(), namespace)
+                .list(&ListParams::default())
+                .await?;
+            let job_names: Vec<String> = jobs
+                .items
+                .into_iter()
+                .filter(|j| {
+                    j.metadata.owner_references.as_ref().is_some_and(|refs| {
+                        refs.iter().any(|r| {
+                            r.kind == "CronJob"
+                                && (cj_uid.is_some_and(|u| u == r.uid) || r.name == name)
+                        })
+                    })
+                })
+                .filter_map(|j| j.metadata.name)
+                .collect();
+            if job_names.is_empty() {
+                Ok(format!("batch.kubernetes.io/job-name=__none_{name}"))
+            } else {
+                Ok(format!("batch.kubernetes.io/job-name in ({})", job_names.join(",")))
+            }
+        }
+        _ => Err(Error::msg(format!("unsupported workload kind {kind}"))),
+    }
 }
 
 pub fn spawn_workload_pods(

@@ -2635,7 +2635,7 @@ impl App {
                 }
             }
             KeyCode::Right => {
-                if matches!(self.active_kind.kind.as_str(), "Deployment" | "StatefulSet") {
+                if self.is_workload_with_pods() {
                     self.trigger_controlled_pods(rows.get(self.table_cursor));
                 }
             }
@@ -2837,7 +2837,10 @@ impl App {
     }
 
     fn is_workload_with_pods(&self) -> bool {
-        matches!(self.active_kind.kind.as_str(), "Deployment" | "StatefulSet")
+        matches!(
+            self.active_kind.kind.as_str(),
+            "Deployment" | "StatefulSet" | "DaemonSet" | "Job" | "CronJob"
+        )
     }
 
     fn trigger_logs(&mut self, row: Option<&TableRow>) {
