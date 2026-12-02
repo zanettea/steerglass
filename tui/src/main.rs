@@ -159,6 +159,7 @@ async fn run_loop(
             }
         }
         app.tick_count = app.tick_count.wrapping_add(1);
+        app.maybe_refresh_utilization();
     }
     Ok(())
 }
@@ -325,6 +326,7 @@ async fn run_external(
                                 kind,
                                 namespace,
                                 name,
+                                initial_yaml,
                                 updated,
                                 app.tx.clone(),
                             );

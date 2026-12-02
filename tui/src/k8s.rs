@@ -133,6 +133,16 @@ pub struct WorkloadRevision {
     pub yaml: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct PodResizeContainer {
+    pub name: String,
+    pub is_init: bool,
+    pub cpu_req: String,
+    pub mem_req: String,
+    pub cpu_lim: String,
+    pub mem_lim: String,
+}
+
 pub enum AppEvent {
     SummaryLoaded {
         context: String,
@@ -192,6 +202,12 @@ pub enum AppEvent {
         namespace: String,
         pod: String,
         result: std::result::Result<Vec<PodContainerInfo>, String>,
+    },
+    PodResizeLoaded {
+        context: String,
+        namespace: String,
+        pod: String,
+        result: std::result::Result<Vec<PodResizeContainer>, String>,
     },
     WorkloadPodsLoaded {
         context: String,
@@ -1114,26 +1130,274 @@ pub fn spawn_suspend_cronjob(
     });
 }
 
+pub fn json_merge_patch(orig: &Value, updated: &Value) -> Value {
+    match (orig, updated) {
+        (Value::Object(o), Value::Object(u)) => {
+            let mut patch = serde_json::Map::new();
+            for (k, uv) in u {
+                match o.get(k) {
+                    Some(ov) if ov == uv => {}
+                    Some(ov) if ov.is_object() && uv.is_object() => {
+                        patch.insert(k.clone(), json_merge_patch(ov, uv));
+                    }
+                    _ => {
+                        patch.insert(k.clone(), uv.clone());
+                    }
+                }
+            }
+            for k in o.keys() {
+                if !u.contains_key(k) {
+                    patch.insert(k.clone(), Value::Null);
+                }
+            }
+            Value::Object(patch)
+        }
+        _ => updated.clone(),
+    }
+}
+
+pub fn extract_pod_resize_patch(orig: &Value, updated: &Value) -> Option<Value> {
+    let (Value::Object(om), Value::Object(um)) = (orig, updated) else {
+        return None;
+    };
+    for (k, uv) in um {
+        if k != "spec" && om.get(k) != Some(uv) {
+            return None;
+        }
+    }
+    for k in om.keys() {
+        if k != "spec" && !um.contains_key(k) {
+            return None;
+        }
+    }
+    let (Some(Value::Object(os)), Some(Value::Object(us))) = (om.get("spec"), um.get("spec")) else {
+        return None;
+    };
+    let container_keys = ["containers", "initContainers", "ephemeralContainers"];
+    for (k, uv) in us {
+        if !container_keys.contains(&k.as_str()) && os.get(k) != Some(uv) {
+            return None;
+        }
+    }
+    for k in os.keys() {
+        if !container_keys.contains(&k.as_str()) && !us.contains_key(k) {
+            return None;
+        }
+    }
+    let mut spec_patch = serde_json::Map::new();
+    for key in container_keys {
+        if os.get(key) == us.get(key) {
+            continue;
+        }
+        let (Some(Value::Array(oa)), Some(Value::Array(ua))) = (os.get(key), us.get(key)) else {
+            return None;
+        };
+        if oa.len() != ua.len() {
+            return None;
+        }
+        let mut changed = Vec::new();
+        for (oc, uc) in oa.iter().zip(ua.iter()) {
+            if oc == uc {
+                continue;
+            }
+            let (Value::Object(ocm), Value::Object(ucm)) = (oc, uc) else {
+                return None;
+            };
+            let Some(name) = ucm.get("name").and_then(|v| v.as_str()) else {
+                return None;
+            };
+            if ocm.get("name").and_then(|v| v.as_str()) != Some(name) {
+                return None;
+            }
+            for (k, uv) in ucm {
+                if k != "resources" && ocm.get(k) != Some(uv) {
+                    return None;
+                }
+            }
+            for k in ocm.keys() {
+                if k != "resources" && !ucm.contains_key(k) {
+                    return None;
+                }
+            }
+            changed.push(serde_json::json!({
+                "name": name,
+                "resources": ucm.get("resources").cloned().unwrap_or(Value::Null),
+            }));
+        }
+        if !changed.is_empty() {
+            spec_patch.insert(key.to_string(), Value::Array(changed));
+        }
+    }
+    if spec_patch.is_empty() {
+        None
+    } else {
+        Some(serde_json::json!({ "spec": Value::Object(spec_patch) }))
+    }
+}
+
+async fn patch_pod_resize(
+    api: &Api<kube::api::DynamicObject>,
+    name: &str,
+    patch: &Value,
+) -> std::result::Result<(), kube::Error> {
+    match api
+        .patch_subresource("resize", name, &PatchParams::default(), &Patch::Strategic(patch))
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(kube::Error::Api(ae)) if ae.code == 404 || ae.code == 405 => {
+            api.patch(name, &PatchParams::default(), &Patch::Strategic(patch))
+                .await?;
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub fn build_resize_patch(c: &PodResizeContainer) -> Value {
+    let mut req = serde_json::Map::new();
+    if !c.cpu_req.trim().is_empty() {
+        req.insert("cpu".into(), Value::String(c.cpu_req.trim().to_string()));
+    }
+    if !c.mem_req.trim().is_empty() {
+        req.insert("memory".into(), Value::String(c.mem_req.trim().to_string()));
+    }
+    let mut lim = serde_json::Map::new();
+    if !c.cpu_lim.trim().is_empty() {
+        lim.insert("cpu".into(), Value::String(c.cpu_lim.trim().to_string()));
+    }
+    if !c.mem_lim.trim().is_empty() {
+        lim.insert("memory".into(), Value::String(c.mem_lim.trim().to_string()));
+    }
+    let mut res = serde_json::Map::new();
+    if !req.is_empty() {
+        res.insert("requests".into(), Value::Object(req));
+    }
+    if !lim.is_empty() {
+        res.insert("limits".into(), Value::Object(lim));
+    }
+    let key = if c.is_init { "initContainers" } else { "containers" };
+    serde_json::json!({
+        "spec": {
+            key: [{
+                "name": c.name,
+                "resources": Value::Object(res),
+            }]
+        }
+    })
+}
+
+pub fn spawn_pod_resize_info(
+    state: Arc<AppState>,
+    context: String,
+    namespace: String,
+    pod_name: String,
+    tx: UnboundedSender<AppEvent>,
+) {
+    tokio::spawn(async move {
+        let res = async {
+            let client = state.client(&context).await?;
+            let api: Api<Pod> = Api::namespaced(client, &namespace);
+            let pod = api.get(&pod_name).await?;
+            let mut out = Vec::new();
+            let push_list = |list: &[k8s_openapi::api::core::v1::Container], is_init: bool, out: &mut Vec<PodResizeContainer>| {
+                for c in list {
+                    let res = c.resources.as_ref();
+                    let req = res.and_then(|r| r.requests.as_ref());
+                    let lim = res.and_then(|r| r.limits.as_ref());
+                    out.push(PodResizeContainer {
+                        name: c.name.clone(),
+                        is_init,
+                        cpu_req: req.and_then(|m| m.get("cpu")).map(|q| q.0.clone()).unwrap_or_default(),
+                        mem_req: req.and_then(|m| m.get("memory")).map(|q| q.0.clone()).unwrap_or_default(),
+                        cpu_lim: lim.and_then(|m| m.get("cpu")).map(|q| q.0.clone()).unwrap_or_default(),
+                        mem_lim: lim.and_then(|m| m.get("memory")).map(|q| q.0.clone()).unwrap_or_default(),
+                    });
+                }
+            };
+            if let Some(spec) = &pod.spec {
+                push_list(&spec.containers, false, &mut out);
+                if let Some(inits) = spec.init_containers.as_deref() {
+                    push_list(inits, true, &mut out);
+                }
+            }
+            Ok::<_, Error>(out)
+        }
+        .await
+        .map_err(|e| e.to_string());
+        let _ = tx.send(AppEvent::PodResizeLoaded {
+            context,
+            namespace,
+            pod: pod_name,
+            result: res,
+        });
+    });
+}
+
+pub fn spawn_pod_resize(
+    state: Arc<AppState>,
+    context: String,
+    namespace: String,
+    pod_name: String,
+    container: PodResizeContainer,
+    tx: UnboundedSender<AppEvent>,
+) {
+    tokio::spawn(async move {
+        let res = async {
+            let patch = build_resize_patch(&container);
+            let pod_kind = KindRef {
+                group: String::new(),
+                version: "v1".into(),
+                kind: "Pod".into(),
+                plural: "pods".into(),
+                namespaced: true,
+                verbs: Vec::new(),
+            };
+            let api = dyn_api(state.client(&context).await?, &pod_kind, Some(&namespace));
+            patch_pod_resize(&api, &pod_name, &patch).await?;
+            Ok::<_, Error>(format!("Resized {pod_name}/{}", container.name))
+        }
+        .await
+        .map_err(|e| e.to_string());
+        let _ = tx.send(AppEvent::ActionDone {
+            message: res,
+            refresh_yaml: true,
+        });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_replace_yaml(
     state: Arc<AppState>,
     context: String,
     kind: KindRef,
     namespace: Option<String>,
     name: String,
+    original_yaml: String,
     yaml_text: String,
     tx: UnboundedSender<AppEvent>,
 ) {
     tokio::spawn(async move {
         let res = async {
-            let value: Value = serde_yaml::from_str(&yaml_text)?;
+            let orig: Value = serde_yaml::from_str(&original_yaml)?;
+            let updated: Value = serde_yaml::from_str(&yaml_text)?;
+            if orig == updated {
+                return Ok::<_, Error>("No changes made".into());
+            }
             let api = dyn_api(state.client(&context).await?, &kind, namespace.as_deref());
-            api.patch(
-                &name,
-                &PatchParams::apply(FIELD_MANAGER).force(),
-                &Patch::Apply(&value),
-            )
-            .await?;
-            Ok::<_, Error>(format!("Applied {} {}", kind.kind, name))
+            if kind.group.is_empty() && kind.kind == "Pod" {
+                if let Some(resize_patch) = extract_pod_resize_patch(&orig, &updated) {
+                    patch_pod_resize(&api, &name, &resize_patch).await?;
+                    return Ok::<_, Error>(format!("Resized Pod {name}"));
+                }
+            }
+            let diff = json_merge_patch(&orig, &updated);
+            if diff.as_object().is_some_and(|m| m.is_empty()) {
+                return Ok::<_, Error>("No changes made".into());
+            }
+            api.patch(&name, &PatchParams::default(), &Patch::Merge(&diff))
+                .await?;
+            Ok::<_, Error>(format!("Patched {} {}", kind.kind, name))
         }
         .await
         .map_err(|e| e.to_string());
@@ -2135,5 +2399,92 @@ mod tests {
         let (all, running) = extract_pod_containers(&pod);
         assert_eq!(all, vec!["app", "helper", "init-db", "sidecar-init", "dbg"]);
         assert_eq!(running, vec!["app", "sidecar-init"]);
+    }
+
+    #[test]
+    fn json_merge_patch_computes_minimal_diff() {
+        let orig = json!({
+            "metadata": {"name": "web", "labels": {"a": "1", "b": "2"}},
+            "spec": {"replicas": 1, "unchanged": true},
+            "status": {"readyReplicas": 1}
+        });
+        let updated = json!({
+            "metadata": {"name": "web", "labels": {"a": "1", "c": "3"}},
+            "spec": {"replicas": 3, "unchanged": true},
+            "status": {"readyReplicas": 1}
+        });
+        assert_eq!(
+            json_merge_patch(&orig, &updated),
+            json!({
+                "metadata": {"labels": {"b": null, "c": "3"}},
+                "spec": {"replicas": 3}
+            })
+        );
+    }
+
+    #[test]
+    fn extract_pod_resize_patch_detects_resources_only_change() {
+        let orig = json!({
+            "metadata": {"name": "web", "namespace": "default"},
+            "spec": {
+                "nodeName": "node-1",
+                "containers": [
+                    {"name": "app", "image": "nginx", "resources": {"requests": {"cpu": "100m"}}},
+                    {"name": "sidecar", "image": "envoy"}
+                ]
+            }
+        });
+        let resized = json!({
+            "metadata": {"name": "web", "namespace": "default"},
+            "spec": {
+                "nodeName": "node-1",
+                "containers": [
+                    {"name": "app", "image": "nginx", "resources": {"requests": {"cpu": "250m"}, "limits": {"memory": "512Mi"}}},
+                    {"name": "sidecar", "image": "envoy"}
+                ]
+            }
+        });
+        assert_eq!(
+            extract_pod_resize_patch(&orig, &resized),
+            Some(json!({
+                "spec": {
+                    "containers": [
+                        {"name": "app", "resources": {"requests": {"cpu": "250m"}, "limits": {"memory": "512Mi"}}}
+                    ]
+                }
+            }))
+        );
+
+        let also_label = json!({
+            "metadata": {"name": "web", "namespace": "default", "labels": {"env": "prod"}},
+            "spec": resized["spec"].clone()
+        });
+        assert_eq!(extract_pod_resize_patch(&orig, &also_label), None);
+    }
+
+    #[test]
+    fn build_resize_patch_formats_requests_and_limits() {
+        let c = PodResizeContainer {
+            name: "app".into(),
+            is_init: false,
+            cpu_req: "200m".into(),
+            mem_req: "256Mi".into(),
+            cpu_lim: "1".into(),
+            mem_lim: "".into(),
+        };
+        assert_eq!(
+            build_resize_patch(&c),
+            json!({
+                "spec": {
+                    "containers": [{
+                        "name": "app",
+                        "resources": {
+                            "requests": {"cpu": "200m", "memory": "256Mi"},
+                            "limits": {"cpu": "1"}
+                        }
+                    }]
+                }
+            })
+        );
     }
 }

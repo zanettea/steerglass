@@ -1325,6 +1325,64 @@ fn render_modal(f: &mut Frame, app: &App) {
                 .block(Block::default().title(" Scale ").borders(Borders::ALL).border_style(Style::default().fg(ACCENT)));
             f.render_widget(p, area);
         }
+        Modal::ResizePrompt {
+            context,
+            namespace,
+            pod,
+            containers,
+            selected_container,
+            active_field,
+            loading,
+            ..
+        } => {
+            let area = centered_rect(58, 36, f.area());
+            f.render_widget(Clear, area);
+            let block = Block::default()
+                .title(format!(" Resize Pod Resources: {context} / {namespace} / {pod} "))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(ACCENT));
+            if *loading {
+                f.render_widget(Paragraph::new(" Loading container resources...").block(block), area);
+            } else if let Some(c) = containers.get(*selected_container) {
+                let container_hint = if containers.len() > 1 {
+                    format!(" ({}/{}, ←/→ switch)", *selected_container + 1, containers.len())
+                } else {
+                    String::new()
+                };
+                let field_line = |idx: usize, label: &str, val: &str| {
+                    let active = *active_field == idx;
+                    let prefix = if active { "> " } else { "  " };
+                    let text = if active { format!("{val}▌") } else { val.to_string() };
+                    let style = if active {
+                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    };
+                    Line::from(vec![
+                        Span::styled(format!("{prefix}{label:<16}"), style),
+                        Span::styled(text, style),
+                    ])
+                };
+                let lines = vec![
+                    Line::from(vec![
+                        Span::raw(" Container: "),
+                        Span::styled(c.name.clone(), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                        Span::styled(container_hint, Style::default().fg(DIM)),
+                    ]),
+                    Line::from(""),
+                    field_line(0, "CPU Request:", &c.cpu_req),
+                    field_line(1, "Memory Request:", &c.mem_req),
+                    field_line(2, "CPU Limit:", &c.cpu_lim),
+                    field_line(3, "Memory Limit:", &c.mem_lim),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        " ↑/↓/Tab Field  Enter Apply (/resize)  Esc Cancel",
+                        Style::default().fg(DIM),
+                    )),
+                ];
+                f.render_widget(Paragraph::new(lines).block(block), area);
+            }
+        }
         Modal::ContainerPicker {
             pod,
             purpose,

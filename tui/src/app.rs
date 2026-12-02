@@ -608,6 +608,16 @@ pub enum Modal {
         name: String,
         input: String,
     },
+    ResizePrompt {
+        context: String,
+        namespace: String,
+        pod: String,
+        containers: Vec<k8s::PodResizeContainer>,
+        selected_container: usize,
+        active_field: usize,
+        preferred_container: Option<String>,
+        loading: bool,
+    },
     EnvPicker {
         context: String,
         selected: usize,
@@ -676,6 +686,7 @@ pub enum PaletteItem {
     Debug,
     ControlledPods,
     RevisionHistory,
+    Resize,
 }
 
 impl PaletteItem {
@@ -703,6 +714,7 @@ impl PaletteItem {
             PaletteItem::Debug => "Action: Debug container (kubectl debug)".into(),
             PaletteItem::ControlledPods => "Action: View controlled pods (Deployment/StatefulSet)".into(),
             PaletteItem::RevisionHistory => "Action: Revision history & diff (Deployment/StatefulSet/DaemonSet)".into(),
+            PaletteItem::Resize => "Action: Resize pod container resources (in-place)".into(),
         }
     }
 
@@ -793,6 +805,7 @@ pub struct App {
     pub utilization_sort: UtilizationSort,
     pub utilization_node_cursor: usize,
     pub utilization_pod_cursor: usize,
+    pub last_utilization_refresh: Option<std::time::Instant>,
 }
 
 impl App {
@@ -889,6 +902,7 @@ impl App {
             utilization_sort: UtilizationSort::CpuDesc,
             utilization_node_cursor: 0,
             utilization_pod_cursor: 0,
+            last_utilization_refresh: None,
         };
 
         app.probe_all_overview();
@@ -1291,14 +1305,29 @@ impl App {
     }
 
     pub fn refresh_utilization(&mut self) {
+        self.last_utilization_refresh = Some(std::time::Instant::now());
         let targets: Vec<String> = if self.selected_contexts.is_empty() {
             self.contexts.first().map(|c| vec![c.name.clone()]).unwrap_or_default()
         } else {
             self.selected_contexts.clone()
         };
         for ctx in targets {
-            self.utilization_loading.insert(ctx.clone(), true);
+            if !self.utilization_by_ctx.contains_key(&ctx) {
+                self.utilization_loading.insert(ctx.clone(), true);
+            }
             k8s::spawn_utilization(self.state.clone(), ctx, self.tx.clone());
+        }
+    }
+
+    pub fn maybe_refresh_utilization(&mut self) {
+        if self.screen != Screen::Utilization {
+            return;
+        }
+        let due = self
+            .last_utilization_refresh
+            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(10));
+        if due {
+            self.refresh_utilization();
         }
     }
 
@@ -1390,6 +1419,7 @@ impl App {
         items.push(PaletteItem::Debug);
         items.push(PaletteItem::ControlledPods);
         items.push(PaletteItem::RevisionHistory);
+        items.push(PaletteItem::Resize);
 
         let q = query.trim().to_lowercase();
         if !q.is_empty() {
@@ -1726,6 +1756,45 @@ impl App {
                 }
                 if need_restart {
                     self.restart_logs_stream();
+                }
+            }
+            AppEvent::PodResizeLoaded {
+                context,
+                namespace,
+                pod,
+                result,
+            } => {
+                let mut close_err: Option<String> = None;
+                if let Modal::ResizePrompt {
+                    context: mc,
+                    namespace: mns,
+                    pod: mp,
+                    containers,
+                    selected_container,
+                    preferred_container,
+                    loading,
+                    ..
+                } = &mut self.modal
+                {
+                    if *mc == context && *mns == namespace && *mp == pod {
+                        *loading = false;
+                        match result {
+                            Ok(list) if !list.is_empty() => {
+                                if let Some(pref) = preferred_container.as_deref() {
+                                    if let Some(idx) = list.iter().position(|c| c.name == pref) {
+                                        *selected_container = idx;
+                                    }
+                                }
+                                *containers = list;
+                            }
+                            Ok(_) => close_err = Some(format!("No containers found in Pod {pod}")),
+                            Err(e) => close_err = Some(e),
+                        }
+                    }
+                }
+                if let Some(err) = close_err {
+                    self.modal = Modal::None;
+                    self.set_toast(err, true);
                 }
             }
             AppEvent::PodContainersLoaded {
@@ -2098,6 +2167,7 @@ impl App {
         let mut open_shell: Option<(String, String, String, String)> = None;
         let mut open_debug: Option<(String, String, String, Vec<String>, usize)> = None;
         let mut open_pf: Option<(String, String, String)> = None;
+        let mut open_resize: Option<(String, String, String, String)> = None;
         match key.code {
             KeyCode::Esc | KeyCode::Backspace => {
                 self.containers_view = None;
@@ -2158,6 +2228,11 @@ impl App {
             KeyCode::Char('F') => {
                 open_pf = Some((cv.context.clone(), cv.namespace.clone(), cv.pod.clone()));
             }
+            KeyCode::Char('e') if !cv.loading && !cv.containers.is_empty() => {
+                if let Some(c) = cv.containers.get(cv.selected) {
+                    open_resize = Some((cv.context.clone(), cv.namespace.clone(), cv.pod.clone(), c.name.clone()));
+                }
+            }
             KeyCode::Char('r') => {
                 cv.loading = true;
                 k8s::spawn_pod_containers(
@@ -2193,6 +2268,8 @@ impl App {
             };
         } else if let Some((ctx, ns, p)) = open_pf {
             self.open_port_forward_prompt(ctx, ns, "Pod".into(), p);
+        } else if let Some((ctx, ns, p, cname)) = open_resize {
+            self.open_resize_prompt(ctx, ns, p, Some(cname));
         }
     }
 
@@ -2641,6 +2718,11 @@ impl App {
                             typed: String::new(),
                         };
                     }
+                } else if self.active_kind.kind == "Pod" {
+                    if let Some(tr) = rows.get(self.table_cursor) {
+                        let ns = tr.row.namespace.clone().unwrap_or_else(|| "default".into());
+                        self.open_resize_prompt(tr.context.clone(), ns, tr.row.name.clone(), None);
+                    }
                 }
             }
 
@@ -2840,6 +2922,26 @@ impl App {
             loading: true,
         };
         k8s::spawn_containers(self.state.clone(), context, namespace, pod, self.tx.clone());
+    }
+
+    fn open_resize_prompt(
+        &mut self,
+        context: String,
+        namespace: String,
+        pod: String,
+        preferred_container: Option<String>,
+    ) {
+        self.modal = Modal::ResizePrompt {
+            context: context.clone(),
+            namespace: namespace.clone(),
+            pod: pod.clone(),
+            containers: Vec::new(),
+            selected_container: 0,
+            active_field: 0,
+            preferred_container,
+            loading: true,
+        };
+        k8s::spawn_pod_resize_info(self.state.clone(), context, namespace, pod, self.tx.clone());
     }
 
     fn open_port_forward_prompt(
@@ -3366,6 +3468,27 @@ impl App {
                                 let rows = self.filtered_rows();
                                 self.trigger_containers(rows.get(self.table_cursor));
                             }
+                            PaletteItem::Resize => {
+                                if self.screen == Screen::Containers {
+                                    if let Some(cv) = &self.containers_view {
+                                        let cname = cv.containers.get(cv.selected).map(|c| c.name.clone());
+                                        let (ctx, ns, p) = (cv.context.clone(), cv.namespace.clone(), cv.pod.clone());
+                                        self.open_resize_prompt(ctx, ns, p, cname);
+                                        return;
+                                    }
+                                }
+                                let rows = self.filtered_rows();
+                                if self.active_kind.kind == "Pod" {
+                                    if let Some(tr) = rows.get(self.table_cursor) {
+                                        let ns = tr.row.namespace.clone().unwrap_or_else(|| "default".into());
+                                        self.open_resize_prompt(tr.context.clone(), ns, tr.row.name.clone(), None);
+                                    } else {
+                                        self.set_toast("No Pod selected to resize", true);
+                                    }
+                                } else {
+                                    self.set_toast("Resize is available on Pods (or inside Containers view)", true);
+                                }
+                            }
                             PaletteItem::Debug => {
                                 let rows = self.filtered_rows();
                                 self.trigger_debug(rows.get(self.table_cursor));
@@ -3828,6 +3951,68 @@ impl App {
                 }
                 _ => {}
             },
+            Modal::ResizePrompt {
+                context,
+                namespace,
+                pod,
+                containers,
+                selected_container,
+                active_field,
+                loading,
+                ..
+            } => {
+                if *loading || containers.is_empty() {
+                    if matches!(key.code, KeyCode::Esc) {
+                        self.modal = Modal::None;
+                    }
+                    return;
+                }
+                match key.code {
+                    KeyCode::Esc => self.modal = Modal::None,
+                    KeyCode::Up | KeyCode::BackTab => {
+                        *active_field = (*active_field + 3) % 4;
+                    }
+                    KeyCode::Down | KeyCode::Tab => {
+                        *active_field = (*active_field + 1) % 4;
+                    }
+                    KeyCode::Left if containers.len() > 1 => {
+                        *selected_container = (*selected_container + containers.len() - 1) % containers.len();
+                    }
+                    KeyCode::Right if containers.len() > 1 => {
+                        *selected_container = (*selected_container + 1) % containers.len();
+                    }
+                    KeyCode::Backspace => {
+                        if let Some(c) = containers.get_mut(*selected_container) {
+                            let s = match *active_field {
+                                0 => &mut c.cpu_req,
+                                1 => &mut c.mem_req,
+                                2 => &mut c.cpu_lim,
+                                _ => &mut c.mem_lim,
+                            };
+                            s.pop();
+                        }
+                    }
+                    KeyCode::Char(ch) if ch.is_ascii_alphanumeric() || ch == '.' => {
+                        if let Some(c) = containers.get_mut(*selected_container) {
+                            let s = match *active_field {
+                                0 => &mut c.cpu_req,
+                                1 => &mut c.mem_req,
+                                2 => &mut c.cpu_lim,
+                                _ => &mut c.mem_lim,
+                            };
+                            s.push(ch);
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if let Some(c) = containers.get(*selected_container).cloned() {
+                            let (ctx, ns, p) = (context.clone(), namespace.clone(), pod.clone());
+                            self.modal = Modal::None;
+                            k8s::spawn_pod_resize(self.state.clone(), ctx, ns, p, c, self.tx.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
             Modal::EnvPicker { context, selected } => match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => self.modal = Modal::None,
                 KeyCode::Up | KeyCode::Char('k') => *selected = selected.saturating_sub(1),
