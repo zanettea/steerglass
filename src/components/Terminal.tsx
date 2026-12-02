@@ -7,6 +7,7 @@ import { api, errText, type ExecMsg, type ObjRef } from "../api";
 import { isDark, onThemeChange } from "../theme";
 import { guardProd } from "../store";
 import { aiBlocked, useAi } from "../ai";
+import { runningContainers } from "../util";
 
 const termTheme = () =>
   isDark()
@@ -285,9 +286,11 @@ function PodTerminal({ objRef, initialContainer }: { objRef: ObjRef; initialCont
 
   useEffect(() => {
     api.getObject(objRef).then((o) => {
-      setContainers((o.spec?.containers ?? []).map((c: any) => c.name));
-      setImages(Object.fromEntries((o.spec?.containers ?? []).map((c: any) => [c.name, c.image])));
-      setContainer((c) => c ?? o.spec?.containers?.[0]?.name);
+      const running = runningContainers(o);
+      const names = (o.spec?.containers ?? []).map((c: any) => c.name);
+      setContainers(running.length >= 1 ? running : names);
+      setImages(Object.fromEntries([...(o.spec?.initContainers ?? []), ...(o.spec?.containers ?? [])].map((c: any) => [c.name, c.image])));
+      setContainer((c) => c ?? running[0] ?? o.spec?.containers?.[0]?.name);
     });
   }, [objRef]);
 

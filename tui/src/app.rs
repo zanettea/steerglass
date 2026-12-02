@@ -373,6 +373,35 @@ pub fn decode_yaml_data_lines(raw: &[String]) -> Vec<String> {
     out
 }
 
+fn kind_short_names(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "Pod" => &["po"],
+        "Deployment" => &["deploy"],
+        "StatefulSet" => &["sts"],
+        "DaemonSet" => &["ds"],
+        "ReplicaSet" => &["rs"],
+        "CronJob" => &["cj"],
+        "Service" => &["svc"],
+        "Ingress" => &["ing"],
+        "ConfigMap" => &["cm"],
+        "PersistentVolumeClaim" => &["pvc"],
+        "PersistentVolume" => &["pv"],
+        "Node" => &["no"],
+        "Namespace" => &["ns"],
+        "Event" => &["ev"],
+        "HorizontalPodAutoscaler" => &["hpa"],
+        "ServiceAccount" => &["sa"],
+        "Endpoints" => &["ep"],
+        "ResourceQuota" => &["quota"],
+        "LimitRange" => &["limits"],
+        "CustomResourceDefinition" => &["crd", "crds"],
+        "NetworkPolicy" => &["netpol"],
+        "PodDisruptionBudget" => &["pdb"],
+        "StorageClass" => &["sc"],
+        _ => &[],
+    }
+}
+
 fn matches_palette_query(label: &str, query: &str) -> bool {
     let label_lower = label.to_lowercase();
     let tokens: Vec<String> = query
@@ -671,6 +700,32 @@ impl PaletteItem {
             PaletteItem::Debug => "Action: Debug container (kubectl debug)".into(),
             PaletteItem::ControlledPods => "Action: View controlled pods (Deployment/StatefulSet)".into(),
             PaletteItem::RevisionHistory => "Action: Revision history & diff (Deployment/StatefulSet/DaemonSet)".into(),
+        }
+    }
+
+    pub fn search_text(&self) -> String {
+        match self {
+            PaletteItem::Kind(k) => {
+                let shorts = kind_short_names(&k.kind).join(" ");
+                if shorts.is_empty() {
+                    format!("{} {}", self.label(), k.plural)
+                } else {
+                    format!("{} {} {}", self.label(), k.plural, shorts)
+                }
+            }
+            _ => self.label(),
+        }
+    }
+
+    fn exact_kind_match(&self, q: &str) -> bool {
+        if let PaletteItem::Kind(k) = self {
+            k.kind.eq_ignore_ascii_case(q)
+                || k.plural.eq_ignore_ascii_case(q)
+                || kind_short_names(&k.kind)
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(q))
+        } else {
+            false
         }
     }
 }
@@ -1335,7 +1390,8 @@ impl App {
 
         let q = query.trim().to_lowercase();
         if !q.is_empty() {
-            items.retain(|i| matches_palette_query(&i.label(), &q));
+            items.retain(|i| matches_palette_query(&i.search_text(), &q));
+            items.sort_by_key(|i| !i.exact_kind_match(&q));
         }
         items
     }
@@ -1591,6 +1647,7 @@ impl App {
                 namespace,
                 pod,
                 containers,
+                running_containers,
             } => {
                 let mut launch: Option<(ContainerPurpose, String, String, String, Option<String>, Vec<String>)> = None;
                 if let Modal::ContainerPicker {
@@ -1604,11 +1661,23 @@ impl App {
                 } = &mut self.modal
                 {
                     if *mc == context && *mns == namespace && *mp == pod {
-                        if containers.len() <= 1 {
+                        if running_containers.len() == 1 {
+                            let chosen = running_containers.first().cloned();
+                            let list = if matches!(purpose, ContainerPurpose::Shell) {
+                                running_containers.clone()
+                            } else {
+                                containers.clone()
+                            };
+                            launch = Some((*purpose, context.clone(), namespace.clone(), pod.clone(), chosen, list));
+                        } else if containers.len() <= 1 {
                             let chosen = containers.first().cloned();
                             launch = Some((*purpose, context.clone(), namespace.clone(), pod.clone(), chosen, containers.clone()));
                         } else {
-                            *mc_list = containers.clone();
+                            *mc_list = if matches!(purpose, ContainerPurpose::Shell) && !running_containers.is_empty() {
+                                running_containers.clone()
+                            } else {
+                                containers.clone()
+                            };
                             *loading = false;
                         }
                     }
@@ -1644,7 +1713,7 @@ impl App {
                     if *mc == context && *mns == namespace && *mp == pod {
                         *mc_list = containers;
                         if container.is_none() {
-                            *container = mc_list.first().cloned();
+                            *container = running_containers.first().or_else(|| mc_list.first()).cloned();
                             if mc_list.len() > 1 || error.is_some() {
                                 *error = None;
                                 need_restart = true;
@@ -4629,6 +4698,7 @@ mod tests {
             namespace: "app".into(),
             pod: "api-0".into(),
             containers: vec!["api".into(), "sidecar".into()],
+            running_containers: vec!["api".into(), "sidecar".into()],
         });
         app.handle_key(KeyEvent::from(KeyCode::Down));
         app.handle_key(KeyEvent::from(KeyCode::Tab));
@@ -5297,6 +5367,7 @@ mod tests {
             namespace: "default".into(),
             pod: "ingress-pod".into(),
             containers: vec!["haproxy-ingress".into(), "access-logs".into()],
+            running_containers: vec!["haproxy-ingress".into(), "access-logs".into()],
         });
         assert!(matches!(
             app.modal,
@@ -5349,6 +5420,7 @@ mod tests {
             namespace: "default".into(),
             pod: "ingress-pod".into(),
             containers: vec!["haproxy-ingress".into(), "access-logs".into()],
+            running_containers: vec!["haproxy-ingress".into(), "access-logs".into()],
         });
         assert!(matches!(
             app.modal,
@@ -5387,6 +5459,7 @@ mod tests {
             namespace: "default".into(),
             pod: "ingress-pod".into(),
             containers: vec!["haproxy-ingress".into(), "access-logs".into()],
+            running_containers: vec!["haproxy-ingress".into(), "access-logs".into()],
         });
         assert!(app.pending_external.is_none());
         app.handle_key(KeyEvent::from(KeyCode::Char('j')));
@@ -5407,6 +5480,7 @@ mod tests {
             namespace: "default".into(),
             pod: "ingress-pod".into(),
             containers: vec!["only-one".into()],
+            running_containers: vec!["only-one".into()],
         });
         assert!(matches!(app.modal, Modal::None));
         assert!(matches!(
@@ -5415,6 +5489,43 @@ mod tests {
                 container: Some(ref c),
                 ..
             }) if c == "only-one"
+        ));
+
+        // Pod with multiple containers (e.g. terminated init + 1 running) skips the picker for Logs and Shell.
+        app.modal = Modal::None;
+        app.handle_key(KeyEvent::from(KeyCode::Char('l')));
+        app.handle_event(AppEvent::ContainersLoaded {
+            context: "ctx".into(),
+            namespace: "default".into(),
+            pod: "ingress-pod".into(),
+            containers: vec!["init-cfg".into(), "app".into()],
+            running_containers: vec!["app".into()],
+        });
+        assert!(matches!(
+            app.modal,
+            Modal::LogsViewer {
+                container: Some(ref c),
+                ..
+            } if c == "app"
+        ));
+
+        app.modal = Modal::None;
+        app.pending_external = None;
+        app.handle_key(KeyEvent::from(KeyCode::Char('s')));
+        app.handle_event(AppEvent::ContainersLoaded {
+            context: "ctx".into(),
+            namespace: "default".into(),
+            pod: "ingress-pod".into(),
+            containers: vec!["init-cfg".into(), "app".into()],
+            running_containers: vec!["app".into()],
+        });
+        assert!(matches!(app.modal, Modal::None));
+        assert!(matches!(
+            app.pending_external,
+            Some(PendingExternal::Shell {
+                container: Some(ref c),
+                ..
+            }) if c == "app"
         ));
     }
 
@@ -5750,6 +5861,7 @@ mod tests {
             namespace: "data".into(),
             pod: "db-1".into(),
             containers: vec!["postgres".into(), "metrics".into()],
+            running_containers: vec!["postgres".into(), "metrics".into()],
         });
         app.handle_key(KeyEvent::from(KeyCode::Char('2')));
         assert!(matches!(
@@ -5785,6 +5897,7 @@ mod tests {
             namespace: "data".into(),
             pod: "db-0".into(),
             containers: vec!["postgres".into()],
+            running_containers: vec!["postgres".into()],
         });
         assert!(matches!(
             app.pending_external,
@@ -6099,5 +6212,25 @@ mod tests {
         ));
         app.handle_key(KeyEvent::from(KeyCode::Esc));
         assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[tokio::test]
+    async fn palette_matches_short_names_and_plurals() {
+        let app = test_app();
+
+        let pv = app.palette_items("pv");
+        assert!(matches!(pv.first(), Some(PaletteItem::Kind(k)) if k.kind == "PersistentVolume"));
+
+        let pvc = app.palette_items("pvc");
+        assert!(matches!(pvc.first(), Some(PaletteItem::Kind(k)) if k.kind == "PersistentVolumeClaim"));
+
+        let pods = app.palette_items("pods");
+        assert!(matches!(pods.first(), Some(PaletteItem::Kind(k)) if k.kind == "Pod"));
+
+        let deploy = app.palette_items("deploy");
+        assert!(matches!(deploy.first(), Some(PaletteItem::Kind(k)) if k.kind == "Deployment"));
+
+        let sts = app.palette_items("sts");
+        assert!(matches!(sts.first(), Some(PaletteItem::Kind(k)) if k.kind == "StatefulSet"));
     }
 }

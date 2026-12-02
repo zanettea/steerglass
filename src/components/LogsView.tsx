@@ -5,7 +5,7 @@ import { api, errText, type ObjRef } from "../api";
 import { useStore } from "../store";
 import { hasAnsi, parseAnsi, stripAnsi, type Span } from "../ansi";
 import { aiBlocked, summarizeLogs, useAi } from "../ai";
-import { typingIn } from "../util";
+import { runningContainers, typingIn } from "../util";
 
 const MAX_LINES = 50_000;
 /** Lines dropped at once when the buffer is full, so trimming isn't an O(n) shift on every batch. */
@@ -40,9 +40,10 @@ export function LogsView({ objRef, initialContainer }: { objRef: ObjRef; initial
 
   useEffect(() => {
     api.getObject(objRef).then((o) => {
+      const running = runningContainers(o);
       const names = [...(o.spec?.initContainers ?? []), ...(o.spec?.containers ?? [])].map((c: any) => c.name);
-      setContainers(names);
-      setContainer((c) => c ?? o.spec?.containers?.[0]?.name);
+      setContainers(running.length === 1 ? running : names);
+      setContainer((c) => c ?? running[0] ?? o.spec?.containers?.[0]?.name);
     });
   }, [objRef]);
 

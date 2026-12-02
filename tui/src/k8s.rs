@@ -185,6 +185,7 @@ pub enum AppEvent {
         namespace: String,
         pod: String,
         containers: Vec<String>,
+        running_containers: Vec<String>,
     },
     PodContainersLoaded {
         context: String,
@@ -816,6 +817,47 @@ pub fn spawn_pod_containers(
     });
 }
 
+fn is_container_running(
+    statuses: Option<&Vec<k8s_openapi::api::core::v1::ContainerStatus>>,
+    name: &str,
+) -> bool {
+    statuses
+        .and_then(|v| v.iter().find(|cs| cs.name == name))
+        .and_then(|cs| cs.state.as_ref())
+        .and_then(|st| st.running.as_ref())
+        .is_some()
+}
+
+pub fn extract_pod_containers(pod: &Pod) -> (Vec<String>, Vec<String>) {
+    let mut names = Vec::new();
+    let mut running = Vec::new();
+    let status = pod.status.as_ref();
+    if let Some(spec) = &pod.spec {
+        let reg_statuses = status.and_then(|s| s.container_statuses.as_ref());
+        for c in &spec.containers {
+            names.push(c.name.clone());
+            if is_container_running(reg_statuses, &c.name) {
+                running.push(c.name.clone());
+            }
+        }
+        let init_statuses = status.and_then(|s| s.init_container_statuses.as_ref());
+        for c in spec.init_containers.as_deref().unwrap_or_default() {
+            names.push(c.name.clone());
+            if is_container_running(init_statuses, &c.name) {
+                running.push(c.name.clone());
+            }
+        }
+        let eph_statuses = status.and_then(|s| s.ephemeral_container_statuses.as_ref());
+        for c in spec.ephemeral_containers.as_deref().unwrap_or_default() {
+            names.push(c.name.clone());
+            if is_container_running(eph_statuses, &c.name) {
+                running.push(c.name.clone());
+            }
+        }
+    }
+    (names, running)
+}
+
 pub fn spawn_containers(
     state: Arc<AppState>,
     context: String,
@@ -829,23 +871,13 @@ pub fn spawn_containers(
         };
         let api: Api<Pod> = Api::namespaced(client, &namespace);
         if let Ok(pod) = api.get(&pod_name).await {
-            let mut names = Vec::new();
-            if let Some(spec) = pod.spec {
-                for c in spec.containers {
-                    names.push(c.name);
-                }
-                for c in spec.init_containers.unwrap_or_default() {
-                    names.push(c.name);
-                }
-                for c in spec.ephemeral_containers.unwrap_or_default() {
-                    names.push(c.name);
-                }
-            }
+            let (names, running_containers) = extract_pod_containers(&pod);
             let _ = tx.send(AppEvent::ContainersLoaded {
                 context,
                 namespace,
                 pod: pod_name,
                 containers: names,
+                running_containers,
             });
         }
     });
@@ -2075,5 +2107,33 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("spec.template.spec.containers[{\"name\":\"web\"}].image")));
         assert!(lines.iter().any(|l| l.contains("2026-12-01T10:00:00Z") && l.contains("kubectl-apply")));
         assert!(lines.iter().any(|l| l.trim() == "spec.replicas"));
+    }
+
+    #[test]
+    fn extract_pod_containers_separates_running_from_terminated() {
+        let pod: Pod = serde_json::from_value(json!({
+            "spec": {
+                "initContainers": [{"name": "init-db"}, {"name": "sidecar-init"}],
+                "containers": [{"name": "app"}, {"name": "helper"}],
+                "ephemeralContainers": [{"name": "dbg"}]
+            },
+            "status": {
+                "initContainerStatuses": [
+                    {"name": "init-db", "state": {"terminated": {"exitCode": 0}}},
+                    {"name": "sidecar-init", "state": {"running": {}}}
+                ],
+                "containerStatuses": [
+                    {"name": "app", "state": {"running": {}}},
+                    {"name": "helper", "state": {"waiting": {"reason": "CrashLoopBackOff"}}}
+                ],
+                "ephemeralContainerStatuses": [
+                    {"name": "dbg", "state": {"terminated": {"exitCode": 0}}}
+                ]
+            }
+        }))
+        .unwrap();
+        let (all, running) = extract_pod_containers(&pod);
+        assert_eq!(all, vec!["app", "helper", "init-db", "sidecar-init", "dbg"]);
+        assert_eq!(running, vec!["app", "sidecar-init"]);
     }
 }

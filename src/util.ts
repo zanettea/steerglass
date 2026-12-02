@@ -58,6 +58,17 @@ export function typingIn(e: KeyboardEvent): boolean {
   return el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable || !!el.closest(".cm-editor, .xterm");
 }
 
+/** Names of containers in a Pod whose status is currently running. */
+export function runningContainers(pod: any): string[] {
+  return [
+    ...(pod?.status?.containerStatuses ?? []),
+    ...(pod?.status?.initContainerStatuses ?? []),
+    ...(pod?.status?.ephemeralContainerStatuses ?? []),
+  ]
+    .filter((s: any) => s?.state?.running)
+    .map((s: any) => s.name as string);
+}
+
 export function shortContext(name: string): string {
   // gke_project_zone_cluster -> cluster; arn:aws:eks:region:acct:cluster/name -> name
   if (name.startsWith("gke_")) return name.split("_").slice(-1)[0];
