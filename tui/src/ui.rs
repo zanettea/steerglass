@@ -8,8 +8,8 @@ use ratatui::widgets::{
 };
 
 use crate::app::{
-    App, ConfirmKind, ContainerPurpose, Focus, Modal, OverviewPane, Screen, UtilizationPane,
-    UtilizationSort, YamlViewMode,
+    App, ConfirmKind, ContainerPurpose, DiffLine, Focus, Modal, OverviewPane, PodPurpose, Screen,
+    UtilizationPane, UtilizationSort, YamlViewMode, compute_line_diff,
 };
 use crate::core::health::Severity;
 use crate::core::rows::{self, Health};
@@ -106,6 +106,15 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
                 spans.push(Span::styled(ns_label, Style::default().fg(Color::Yellow)));
             }
 
+            if app.active_kind.kind == "Pod" {
+                if let Some((owner, _)) = &app.active_label_selector {
+                    let hint = if app.nav_back.is_some() { " (Esc back)" } else { " (Esc clear)" };
+                    spans.push(Span::styled("  │  of ", Style::default().fg(DIM)));
+                    spans.push(Span::styled(owner.as_str(), Style::default().fg(Color::Magenta)));
+                    spans.push(Span::styled(hint, Style::default().fg(DIM)));
+                }
+            }
+
             if app.filter_active || !app.filter_text.is_empty() {
                 spans.push(Span::styled("  │  /", Style::default().fg(DIM)));
                 spans.push(Span::styled(
@@ -136,6 +145,24 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
                 if app.filter_active {
                     spans.push(Span::styled("▌", Style::default().fg(Color::Green)));
                 }
+            }
+        }
+        Screen::Containers => {
+            spans.push(Span::styled(
+                "Containers",
+                Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+            ));
+            if let Some(cv) = &app.containers_view {
+                spans.push(Span::styled("  │  ", Style::default().fg(DIM)));
+                spans.push(Span::styled(cv.context.as_str(), Style::default().fg(ACCENT)));
+                spans.push(Span::styled("  ns:", Style::default().fg(DIM)));
+                spans.push(Span::styled(cv.namespace.as_str(), Style::default().fg(Color::Yellow)));
+                spans.push(Span::styled("  pod:", Style::default().fg(DIM)));
+                spans.push(Span::styled(
+                    cv.pod.as_str(),
+                    Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+                ));
+                spans.push(Span::styled(" (Esc back)", Style::default().fg(DIM)));
             }
         }
     }
@@ -218,6 +245,92 @@ fn render_main(f: &mut Frame, app: &App, area: Rect) {
         Screen::Overview => render_overview(f, app, area),
         Screen::Resources => render_resources(f, app, area),
         Screen::Utilization => render_utilization(f, app, area),
+        Screen::Containers => render_containers(f, app, area),
+    }
+}
+
+fn render_containers(f: &mut Frame, app: &App, area: Rect) {
+    let Some(cv) = &app.containers_view else {
+        return;
+    };
+    let block = Block::default()
+        .title(format!(
+            " Containers: {} / {} (↑/↓ select, l/Enter logs, s shell, d/X debug, F forward, r refresh, Esc back) ",
+            cv.context, cv.pod
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(if app.focus == Focus::Main { ACCENT } else { DIM }));
+    if cv.loading {
+        f.render_widget(Paragraph::new(" Loading containers...").block(block), area);
+    } else if let Some(err) = &cv.error {
+        f.render_widget(
+            Paragraph::new(err.as_str())
+                .style(Style::default().fg(Color::Red))
+                .block(block)
+                .wrap(Wrap { trim: false }),
+            area,
+        );
+    } else {
+        let header = TuiRow::new(vec![
+            Cell::from("NAME"),
+            Cell::from("TYPE"),
+            Cell::from("STATE"),
+            Cell::from("READY"),
+            Cell::from("RESTARTS"),
+            Cell::from("PORTS"),
+            Cell::from("IMAGE"),
+        ])
+        .style(Style::default().fg(DIM).add_modifier(Modifier::BOLD));
+        let rows: Vec<TuiRow> = cv
+            .containers
+            .iter()
+            .map(|c| {
+                let st_color = if c.state == "Running" {
+                    Color::Green
+                } else if c.state.contains("CrashLoop")
+                    || c.state.contains("Error")
+                    || c.state.contains("Err")
+                    || c.state.contains("Failed")
+                {
+                    Color::Red
+                } else if c.state.starts_with("Waiting") {
+                    Color::Yellow
+                } else {
+                    DIM
+                };
+                TuiRow::new(vec![
+                    Cell::from(c.name.as_str()),
+                    Cell::from(c.kind.as_str()).style(Style::default().fg(DIM)),
+                    Cell::from(c.state.as_str()).style(Style::default().fg(st_color)),
+                    Cell::from(if c.ready { "true" } else { "false" }),
+                    Cell::from(c.restarts.to_string()),
+                    Cell::from(c.ports.as_str()),
+                    Cell::from(c.image.as_str()),
+                ])
+            })
+            .collect();
+        let widths = [
+            Constraint::Percentage(18),
+            Constraint::Length(10),
+            Constraint::Percentage(20),
+            Constraint::Length(6),
+            Constraint::Length(9),
+            Constraint::Percentage(14),
+            Constraint::Percentage(26),
+        ];
+        let table = Table::new(rows, widths)
+            .header(header)
+            .block(block)
+            .row_highlight_style(
+                Style::default()
+                    .bg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD),
+            );
+        let mut state = TableState::default();
+        if !cv.containers.is_empty() {
+            state.select(Some(cv.selected.min(cv.containers.len() - 1)));
+        }
+        f.render_stateful_widget(table, area, &mut state);
     }
 }
 
@@ -536,8 +649,17 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
 
     let keys = match app.screen {
         Screen::Overview => "0 Overview  1-9 Cluster  J/K Move  e Env  u Usage  Tab Sidebar  o Pane  Enter Open  Space Multi  s Scan  : Palette  ? Help  q Quit",
-        Screen::Resources => ":/Ctrl+K Palette  / Filter  u Usage  A Age-sort  n Namespace  [/] Kind  Enter/y YAML  d Describe  c Containers  l Logs  s Shell  X Debug  F Forward  D/Del Delete  ? Help  q Quit",
+        Screen::Resources => {
+            if matches!(app.active_kind.kind.as_str(), "Deployment" | "StatefulSet") {
+                ":/Ctrl+K Palette  / Filter  n Namespace  [/] Kind  Enter/p/→ Pods  y YAML  c Containers  l Logs  s Shell  X Debug  F Forward  ? Help  q Quit"
+            } else if app.active_kind.kind == "Pod" {
+                ":/Ctrl+K Palette  / Filter  n Namespace  [/] Kind  Enter/c Containers  y YAML  d Describe  l Logs  s Shell  X Debug  F Forward  D/Del Delete  ? Help  q Quit"
+            } else {
+                ":/Ctrl+K Palette  / Filter  u Usage  A Age-sort  n Namespace  [/] Kind  Enter/y YAML  d Describe  D/Del Delete  ? Help  q Quit"
+            }
+        }
         Screen::Utilization => "/ Filter  o Switch Pane  c Sort CPU  m Sort Memory  r Refresh  j/k Scroll  Enter Open Pod  0/Esc Overview  ? Help  q Quit",
+        Screen::Containers => "j/k Select  l/Enter Logs  s Shell  d/X Debug  F Forward  r Refresh  Esc Back  ? Help  q Quit",
     };
 
     let p = Paragraph::new(Line::from(Span::styled(keys, Style::default().fg(DIM))))
@@ -548,7 +670,7 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
 fn render_modal(f: &mut Frame, app: &App) {
     match &app.modal {
         Modal::None => {}
-        Modal::Help => {
+        Modal::Help { scroll } => {
             let area = centered_rect(76, 85, f.area());
             f.render_widget(Clear, area);
             let lines = vec![
@@ -568,27 +690,39 @@ fn render_modal(f: &mut Frame, app: &App) {
                 Line::from("  /            Filter table (supports status:bad, status:error, status:warn)"),
                 Line::from("  A (Shift+A)  Sort by Age (newest first / oldest first / name)"),
                 Line::from("  j / k / ↑ /↓ Navigate rows (g/G top/bottom, PgUp/PgDn)"),
-                Line::from("  Enter / y    View YAML"),
+                Line::from("  Enter        Containers (Pod) / Controlled Pods (Deployment, StatefulSet) / YAML (others)"),
+                Line::from("  y            View YAML (/ or Ctrl+F: search, n/N: next/prev, m: managedFields, x/i: decode/interpret, c: copy, z: full)"),
+                Line::from("  H (Shift+H)  Revision history & diff (Deployment, StatefulSet, DaemonSet)"),
                 Line::from("  d            Describe selected resource (kubectl describe)"),
                 Line::from("  x / i        Decode Secret data / Interpret certs, JSON, JWT"),
                 Line::from("  c (in YAML)  Copy displayed YAML/decoded/interpreted content"),
                 Line::from("  z (in YAML/Logs) Toggle borderless fullscreen view for clean selection"),
                 Line::from("  E            Edit YAML in $EDITOR and apply"),
-                Line::from("  l            Pod Logs (/: filter, s/Ctrl+F: search, n/N: next/prev, f: follow, t: ts, w: wrap, c: container)"),
-                Line::from("  c / C (Pod)  Pod Containers view (l: logs, s: shell, d/X: debug)"),
-                Line::from("  s            Pod Shell (kubectl exec -it) / Overview: full scan"),
-                Line::from("  X (Shift+X)  Debug container (kubectl debug on Pod or Node)"),
-                Line::from("  F (Shift+F)  Port-forward (Pod or Service)"),
+                Line::from("  l            Pod/Workload Logs (/: filter, s/Ctrl+F: search, n/N: next/prev, f: follow, t: ts, w: wrap, c: container)"),
+                Line::from("  c / C        Containers view (Pod, Deployment, StatefulSet -> l: logs, s: shell, d/X: debug)"),
+                Line::from("  s            Shell (kubectl exec -it on Pod, Deployment, StatefulSet) / Overview: full scan"),
+                Line::from("  X (Shift+X)  Debug container (kubectl debug on Pod, Node, Deployment, StatefulSet)"),
+                Line::from("  F (Shift+F)  Port-forward (Pod, Service, Deployment, StatefulSet)"),
+                Line::from("  p / →        Navigate to controlled Pods (Deployment, StatefulSet)"),
                 Line::from("  r            Rollout Restart (Deployment/StatefulSet/DaemonSet)"),
                 Line::from("  S            Scale replicas (Deployment/StatefulSet/ReplicaSet)"),
                 Line::from("  c / p        Node Cordon/Uncordon  |  CronJob Suspend/Resume"),
                 Line::from("  D / Del      Delete resource (PROD requires typing name)"),
-                Line::from("  R            Reload kubeconfig"),
+                Line::from("  R / F5       Reload kubeconfig & refresh credentials"),
                 Line::from("  Ctrl+Z       Suspend TUI (fg to resume)"),
                 Line::from("  q / Ctrl+C   Quit"),
             ];
+            let inner_h = area.height.saturating_sub(2) as usize;
+            let max_scroll = lines.len().saturating_sub(inner_h);
+            let offset = (*scroll).min(max_scroll);
             let p = Paragraph::new(lines)
-                .block(Block::default().title(" Help (Esc to close) ").borders(Borders::ALL).border_style(Style::default().fg(ACCENT)));
+                .scroll((offset as u16, 0))
+                .block(
+                    Block::default()
+                        .title(" Help (↑/↓/j/k scroll, Esc to close) ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(ACCENT)),
+                );
             f.render_widget(p, area);
         }
         Modal::CommandPalette { query, selected } => {
@@ -751,6 +885,9 @@ fn render_modal(f: &mut Frame, app: &App) {
             mode,
             fullscreen,
             scroll,
+            search_active,
+            search_text,
+            search_match,
             loading,
             error,
             ..
@@ -759,18 +896,64 @@ fn render_modal(f: &mut Frame, app: &App) {
                 YamlViewMode::Raw => "",
                 YamlViewMode::Decoded => " [DECODED]",
                 YamlViewMode::Interpreted => " [INTERPRETED]",
+                YamlViewMode::ManagedFields => " [MANAGED FIELDS]",
             };
             let title = format!(
-                " YAML: {context} / {} / {name}{mode_tag} (j/k scroll, x decode, i interpret, c copy, z full, E $EDITOR, Esc close) ",
+                " YAML: {context} / {} / {name}{mode_tag} (/ search, n/N, m history, j/k scroll, x decode, i interpret, c copy, z full, E $EDITOR, Esc close) ",
                 kind.kind
             );
+
+            let sq = search_text.trim().to_lowercase();
+            let render_yaml_lines = |height: usize| -> Vec<Line<'_>> {
+                lines
+                    .iter()
+                    .enumerate()
+                    .skip(*scroll)
+                    .take(height)
+                    .map(|(idx, l)| {
+                        if !sq.is_empty() {
+                            let bg = if *search_match == Some(idx) {
+                                Color::LightCyan
+                            } else {
+                                Color::Cyan
+                            };
+                            highlight_log_match(l, &sq, bg)
+                        } else {
+                            color_yaml_line(l)
+                        }
+                    })
+                    .collect()
+            };
+            let show_search = *search_active || !search_text.is_empty();
+            let build_search_line = || -> Line<'static> {
+                let mut spans = vec![
+                    Span::styled(" Search: ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                    Span::styled(search_text.clone(), Style::default().fg(Color::Cyan)),
+                ];
+                if *search_active {
+                    spans.push(Span::styled("▌", Style::default().fg(Color::Cyan)));
+                } else if !sq.is_empty() && search_match.is_none() {
+                    spans.push(Span::styled("  (no match)", Style::default().fg(Color::Red)));
+                } else if let Some(idx) = search_match {
+                    spans.push(Span::styled(
+                        format!("  (line {}, n/N next/prev, Esc clear)", idx + 1),
+                        Style::default().fg(DIM),
+                    ));
+                }
+                Line::from(spans)
+            };
 
             if *fullscreen {
                 let area = f.area();
                 f.render_widget(Clear, area);
+                let constraints = if show_search {
+                    vec![Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)]
+                } else {
+                    vec![Constraint::Length(1), Constraint::Min(1)]
+                };
                 let chunks = Layout::default()
                     .direction(Direction::Vertical)
-                    .constraints([Constraint::Length(1), Constraint::Min(1)])
+                    .constraints(constraints)
                     .split(area);
                 f.render_widget(
                     Paragraph::new(Line::from(Span::styled(
@@ -779,24 +962,24 @@ fn render_modal(f: &mut Frame, app: &App) {
                     ))),
                     chunks[0],
                 );
+                let body_area = if show_search {
+                    f.render_widget(Paragraph::new(build_search_line()), chunks[1]);
+                    chunks[2]
+                } else {
+                    chunks[1]
+                };
                 if *loading {
-                    f.render_widget(Paragraph::new("Loading YAML..."), chunks[1]);
+                    f.render_widget(Paragraph::new("Loading YAML..."), body_area);
                 } else if let Some(err) = error {
                     f.render_widget(
                         Paragraph::new(err.as_str())
                             .style(Style::default().fg(Color::Red))
                             .wrap(Wrap { trim: false }),
-                        chunks[1],
+                        body_area,
                     );
                 } else {
-                    let inner_h = chunks[1].height as usize;
-                    let visible: Vec<Line> = lines
-                        .iter()
-                        .skip(*scroll)
-                        .take(inner_h)
-                        .map(|l| color_yaml_line(l))
-                        .collect();
-                    f.render_widget(Paragraph::new(visible), chunks[1]);
+                    let inner_h = body_area.height as usize;
+                    f.render_widget(Paragraph::new(render_yaml_lines(inner_h)), body_area);
                 }
             } else {
                 let area = centered_rect(88, 86, f.area());
@@ -816,15 +999,19 @@ fn render_modal(f: &mut Frame, app: &App) {
                             .wrap(Wrap { trim: false }),
                         area,
                     );
+                } else if show_search {
+                    let inner = block.inner(area);
+                    f.render_widget(block, area);
+                    let chunks = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([Constraint::Length(1), Constraint::Min(1)])
+                        .split(inner);
+                    f.render_widget(Paragraph::new(build_search_line()), chunks[0]);
+                    let inner_h = chunks[1].height as usize;
+                    f.render_widget(Paragraph::new(render_yaml_lines(inner_h)), chunks[1]);
                 } else {
                     let inner_h = area.height.saturating_sub(2) as usize;
-                    let visible: Vec<Line> = lines
-                        .iter()
-                        .skip(*scroll)
-                        .take(inner_h)
-                        .map(|l| color_yaml_line(l))
-                        .collect();
-                    f.render_widget(Paragraph::new(visible).block(block), area);
+                    f.render_widget(Paragraph::new(render_yaml_lines(inner_h)).block(block), area);
                 }
             }
         }
@@ -1154,25 +1341,103 @@ fn render_modal(f: &mut Frame, app: &App) {
                 f.render_widget(List::new(items).block(block), area);
             }
         }
-        Modal::ContainersView {
-            context,
-            pod,
-            containers,
+        Modal::PodPicker {
+            workload_kind,
+            workload_name,
+            purpose,
+            pods,
             selected,
             loading,
             error,
             ..
         } => {
-            let area = centered_rect(90, 72, f.area());
+            let what = match purpose {
+                PodPurpose::Logs => "Logs",
+                PodPurpose::Shell => "Shell",
+                PodPurpose::Containers => "Containers",
+                PodPurpose::Debug => "Debug",
+                PodPurpose::PortForward => "Port-Forward",
+            };
+            let height = if *loading || error.is_some() {
+                6
+            } else {
+                (pods.len() as u16 + 2).min(f.area().height.saturating_sub(4)).max(6)
+            };
+            let width = 84u16.min(f.area().width.saturating_sub(4)).max(36);
+            let area = Rect {
+                x: f.area().x + f.area().width.saturating_sub(width) / 2,
+                y: f.area().y + f.area().height.saturating_sub(height) / 2,
+                width,
+                height,
+            };
             f.render_widget(Clear, area);
             let block = Block::default()
                 .title(format!(
-                    " Containers: {context} / {pod} (↑/↓ select, l/Enter logs, s shell, d/X debug, r refresh, Esc close) "
+                    " Select Pod for {what}: {workload_kind}/{workload_name} (↑/↓, 1-9, Enter, Esc) "
                 ))
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(ACCENT));
             if *loading {
-                f.render_widget(Paragraph::new(" Loading containers...").block(block), area);
+                f.render_widget(Paragraph::new(" Loading controlled pods...").block(block), area);
+            } else if let Some(err) = error {
+                f.render_widget(
+                    Paragraph::new(format!(" {err}"))
+                        .style(Style::default().fg(Color::Red))
+                        .block(block)
+                        .wrap(Wrap { trim: false }),
+                    area,
+                );
+            } else {
+                let items: Vec<ListItem> = pods
+                    .iter()
+                    .map(|p| {
+                        let node_str = if p.node.is_empty() { "" } else { p.node.as_str() };
+                        ListItem::new(Line::from(format!(
+                            " {}  {}  {}  rst:{}  {}",
+                            p.name, p.ready, p.phase, p.restarts, node_str
+                        )))
+                    })
+                    .collect();
+                let mut state = ListState::default();
+                if !items.is_empty() {
+                    state.select(Some((*selected).min(items.len() - 1)));
+                }
+                let list = List::new(items)
+                    .block(block)
+                    .highlight_style(
+                        Style::default()
+                            .fg(Color::Black)
+                            .bg(ACCENT)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                    .highlight_symbol("▶ ");
+                f.render_stateful_widget(list, area, &mut state);
+            }
+        }
+        Modal::RevisionHistory {
+            context,
+            namespace,
+            kind,
+            name,
+            revisions,
+            selected,
+            diff_scroll,
+            focus_diff,
+            show_full,
+            loading,
+            error,
+        } => {
+            let area = centered_rect(92, 86, f.area());
+            f.render_widget(Clear, area);
+            let mode_label = if *show_full { "Full YAML" } else { "Diff vs prev" };
+            let block = Block::default()
+                .title(format!(
+                    " History ({mode_label}): {context} / {namespace} / {kind}/{name} (Tab pane, ↑/↓/PgUp/PgDn scroll, f/Enter toggle full, c copy, Esc close) "
+                ))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(ACCENT));
+            if *loading {
+                f.render_widget(Paragraph::new(" Loading revision history...").block(block), area);
             } else if let Some(err) = error {
                 f.render_widget(
                     Paragraph::new(err.as_str())
@@ -1181,66 +1446,101 @@ fn render_modal(f: &mut Frame, app: &App) {
                         .wrap(Wrap { trim: false }),
                     area,
                 );
+            } else if revisions.is_empty() {
+                f.render_widget(
+                    Paragraph::new(" No revisions found for this workload.").block(block),
+                    area,
+                );
             } else {
-                let header = TuiRow::new(vec![
-                    Cell::from("NAME"),
-                    Cell::from("TYPE"),
-                    Cell::from("STATE"),
-                    Cell::from("READY"),
-                    Cell::from("RESTARTS"),
-                    Cell::from("PORTS"),
-                    Cell::from("IMAGE"),
-                ])
-                .style(Style::default().fg(DIM).add_modifier(Modifier::BOLD));
-                let rows: Vec<TuiRow> = containers
+                let inner = block.inner(area);
+                f.render_widget(block, area);
+                let rev_h = (revisions.len() as u16 + 2).min(inner.height / 3).max(4);
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Length(rev_h), Constraint::Min(1)])
+                    .split(inner);
+
+                let rev_items: Vec<ListItem> = revisions
                     .iter()
-                    .map(|c| {
-                        let st_color = if c.state == "Running" {
-                            Color::Green
-                        } else if c.state.contains("CrashLoop")
-                            || c.state.contains("Error")
-                            || c.state.contains("Err")
-                            || c.state.contains("Failed")
-                        {
-                            Color::Red
-                        } else if c.state.starts_with("Waiting") {
-                            Color::Yellow
+                    .enumerate()
+                    .map(|(i, r)| {
+                        let cause = r
+                            .change_cause
+                            .as_deref()
+                            .map(|c| format!("  \"{c}\""))
+                            .unwrap_or_default();
+                        let age = if r.created.is_empty() {
+                            "-".into()
                         } else {
-                            DIM
+                            crate::k8s::format_time_ago(&r.created).unwrap_or_else(|| format_age(&r.created))
                         };
-                        TuiRow::new(vec![
-                            Cell::from(c.name.as_str()),
-                            Cell::from(c.kind.as_str()).style(Style::default().fg(DIM)),
-                            Cell::from(c.state.as_str()).style(Style::default().fg(st_color)),
-                            Cell::from(if c.ready { "true" } else { "false" }),
-                            Cell::from(c.restarts.to_string()),
-                            Cell::from(c.ports.as_str()),
-                            Cell::from(c.image.as_str()),
-                        ])
+                        let delta = revisions
+                            .get(i + 1)
+                            .and_then(|prev| crate::k8s::format_time_delta(&r.created, &prev.created))
+                            .map(|d| format!(" ({d})"))
+                            .unwrap_or_default();
+                        ListItem::new(Line::from(format!(
+                            " rev #{:<3}  {:>9}{:<9}  {}{}",
+                            r.revision, age, delta, r.images, cause
+                        )))
                     })
                     .collect();
-                let widths = [
-                    Constraint::Percentage(18),
-                    Constraint::Length(10),
-                    Constraint::Percentage(20),
-                    Constraint::Length(6),
-                    Constraint::Length(9),
-                    Constraint::Percentage(14),
-                    Constraint::Percentage(26),
-                ];
-                let table = Table::new(rows, widths)
-                    .header(header)
-                    .block(block)
-                    .row_highlight_style(
+                let mut list_state = ListState::default();
+                list_state.select(Some((*selected).min(revisions.len() - 1)));
+                let rev_list = List::new(rev_items)
+                    .block(
+                        Block::default()
+                            .title(if *focus_diff { " Revisions " } else { " Revisions (active) " })
+                            .borders(Borders::BOTTOM)
+                            .border_style(Style::default().fg(if *focus_diff { DIM } else { ACCENT })),
+                    )
+                    .highlight_style(
                         Style::default()
-                            .bg(Color::DarkGray)
+                            .fg(Color::Black)
+                            .bg(ACCENT)
                             .add_modifier(Modifier::BOLD),
-                    );
-                let mut state = TableState::default();
-                if !containers.is_empty() {
-                    state.select(Some((*selected).min(containers.len() - 1)));
-                }
-                f.render_stateful_widget(table, area, &mut state);
+                    )
+                    .highlight_symbol("▶ ");
+                f.render_stateful_widget(rev_list, chunks[0], &mut list_state);
+
+                let cur = &revisions[*selected.min(&revisions.len().saturating_sub(1))];
+                let diff_block = Block::default()
+                    .title(if *focus_diff {
+                        format!(" {mode_label} (active — ↑/↓/PgUp/PgDn/g/G scroll) ")
+                    } else {
+                        format!(" {mode_label} (Tab to focus, PgUp/PgDn/J/K scroll) ")
+                    })
+                    .borders(Borders::TOP)
+                    .border_style(Style::default().fg(if *focus_diff { ACCENT } else { DIM }));
+                let diff_inner_h = diff_block.inner(chunks[1]).height as usize;
+                let all_diff_lines: Vec<Line> = if *show_full {
+                    cur.yaml
+                        .lines()
+                        .map(|l| color_yaml_line(l))
+                        .collect()
+                } else {
+                    let new_lines: Vec<String> = cur.yaml.lines().map(ToString::to_string).collect();
+                    let old_lines: Vec<String> = revisions
+                        .get(*selected + 1)
+                        .map(|p| p.yaml.lines().map(ToString::to_string).collect())
+                        .unwrap_or_default();
+                    compute_line_diff(&old_lines, &new_lines)
+                        .into_iter()
+                        .map(|d| match d {
+                            DiffLine::Context(s) => Line::from(Span::styled(format!("  {s}"), Style::default().fg(DIM))),
+                            DiffLine::Added(s) => Line::from(Span::styled(format!("+ {s}"), Style::default().fg(Color::Green))),
+                            DiffLine::Removed(s) => Line::from(Span::styled(format!("- {s}"), Style::default().fg(Color::Red))),
+                        })
+                        .collect()
+                };
+                let max_scroll = all_diff_lines.len().saturating_sub(diff_inner_h);
+                let offset = (*diff_scroll).min(max_scroll);
+                let visible_diff: Vec<Line> = all_diff_lines
+                    .into_iter()
+                    .skip(offset)
+                    .take(diff_inner_h)
+                    .collect();
+                f.render_widget(Paragraph::new(visible_diff).block(diff_block), chunks[1]);
             }
         }
         Modal::EnvPicker { context, selected } => {

@@ -17,6 +17,7 @@ pub enum Screen {
     Overview,
     Resources,
     Utilization,
+    Containers,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,10 +62,91 @@ pub enum YamlViewMode {
     Raw,
     Decoded,
     Interpreted,
+    ManagedFields,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffLine {
+    Context(String),
+    Added(String),
+    Removed(String),
+}
+
+pub fn compute_line_diff(old: &[String], new: &[String]) -> Vec<DiffLine> {
+    let n = old.len();
+    let m = new.len();
+    if n == 0 {
+        return new.iter().map(|l| DiffLine::Added(l.clone())).collect();
+    }
+    if m == 0 {
+        return old.iter().map(|l| DiffLine::Removed(l.clone())).collect();
+    }
+    // Guard against huge inputs (> 1000x1000) by falling back to simple removed/added.
+    if n.saturating_mul(m) > 1_000_000 {
+        let mut out: Vec<DiffLine> = old.iter().map(|l| DiffLine::Removed(l.clone())).collect();
+        out.extend(new.iter().map(|l| DiffLine::Added(l.clone())));
+        return out;
+    }
+
+    let mut dp = vec![vec![0usize; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if old[i] == new[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+
+    let mut out = Vec::with_capacity(n + m);
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if old[i] == new[j] {
+            out.push(DiffLine::Context(old[i].clone()));
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            out.push(DiffLine::Removed(old[i].clone()));
+            i += 1;
+        } else {
+            out.push(DiffLine::Added(new[j].clone()));
+            j += 1;
+        }
+    }
+    while i < n {
+        out.push(DiffLine::Removed(old[i].clone()));
+        i += 1;
+    }
+    while j < m {
+        out.push(DiffLine::Added(new[j].clone()));
+        j += 1;
+    }
+    out
 }
 
 pub const DEFAULT_SIDEBAR_WIDTH: u16 = 30;
 pub const DEFAULT_OVERVIEW_SPLIT_PCT: u16 = 48;
+
+#[derive(Debug, Clone)]
+pub struct ContainersViewState {
+    pub context: String,
+    pub namespace: String,
+    pub pod: String,
+    pub containers: Vec<k8s::PodContainerInfo>,
+    pub selected: usize,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NavBackState {
+    pub kind: KindRef,
+    pub namespace: Option<String>,
+    pub filter_text: String,
+    pub table_cursor: usize,
+    pub selected_contexts: Vec<String>,
+}
 
 #[derive(Debug, Clone)]
 pub struct TableRow {
@@ -181,7 +263,7 @@ pub fn parse_port_forward_input(
 
 pub fn yaml_lines_for_mode(raw: &[String], mode: YamlViewMode) -> Vec<String> {
     match mode {
-        YamlViewMode::Raw => raw.to_vec(),
+        YamlViewMode::Raw | YamlViewMode::ManagedFields => raw.to_vec(),
         YamlViewMode::Decoded => decode_yaml_data_lines(raw),
         YamlViewMode::Interpreted => crate::interpret::interpret_yaml_lines(raw),
     }
@@ -400,10 +482,19 @@ pub enum ContainerPurpose {
     Shell,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PodPurpose {
+    Logs,
+    Shell,
+    Containers,
+    Debug,
+    PortForward,
+}
+
 #[derive(Debug, Clone)]
 pub enum Modal {
     None,
-    Help,
+    Help { scroll: usize },
     CommandPalette {
         query: String,
         selected: usize,
@@ -418,10 +509,27 @@ pub enum Modal {
         namespace: Option<String>,
         name: String,
         raw_lines: Vec<String>,
+        managed_fields_lines: Vec<String>,
         lines: Vec<String>,
         mode: YamlViewMode,
         fullscreen: bool,
         scroll: usize,
+        search_active: bool,
+        search_text: String,
+        search_match: Option<usize>,
+        loading: bool,
+        error: Option<String>,
+    },
+    RevisionHistory {
+        context: String,
+        namespace: String,
+        kind: String,
+        name: String,
+        revisions: Vec<k8s::WorkloadRevision>,
+        selected: usize,
+        diff_scroll: usize,
+        focus_diff: bool,
+        show_full: bool,
         loading: bool,
         error: Option<String>,
     },
@@ -481,11 +589,13 @@ pub enum Modal {
         selected: usize,
         loading: bool,
     },
-    ContainersView {
+    PodPicker {
         context: String,
         namespace: String,
-        pod: String,
-        containers: Vec<k8s::PodContainerInfo>,
+        workload_kind: String,
+        workload_name: String,
+        purpose: PodPurpose,
+        pods: Vec<k8s::ControlledPodInfo>,
         selected: usize,
         loading: bool,
         error: Option<String>,
@@ -532,6 +642,8 @@ pub enum PaletteItem {
     Describe,
     Containers,
     Debug,
+    ControlledPods,
+    RevisionHistory,
 }
 
 impl PaletteItem {
@@ -557,6 +669,8 @@ impl PaletteItem {
             PaletteItem::Describe => "Action: Describe selected resource".into(),
             PaletteItem::Containers => "Action: View pod containers".into(),
             PaletteItem::Debug => "Action: Debug container (kubectl debug)".into(),
+            PaletteItem::ControlledPods => "Action: View controlled pods (Deployment/StatefulSet)".into(),
+            PaletteItem::RevisionHistory => "Action: Revision history & diff (Deployment/StatefulSet/DaemonSet)".into(),
         }
     }
 }
@@ -587,6 +701,10 @@ pub struct App {
     pub active_kind: KindRef,
     pub namespaces: Vec<String>,
     pub active_namespace: Option<String>,
+    pub active_label_selector: Option<(String, String)>,
+    pub pending_pod_nav: Option<(String, String, String, String)>,
+    pub nav_back: Option<NavBackState>,
+    pub containers_view: Option<ContainersViewState>,
 
     pub watch_gen: u64,
     pub watch_handles: Vec<AbortHandle>,
@@ -683,6 +801,10 @@ impl App {
             active_kind,
             namespaces: Vec::new(),
             active_namespace: None,
+            active_label_selector: None,
+            pending_pod_nav: None,
+            nav_back: None,
+            containers_view: None,
             watch_gen: 0,
             watch_handles: Vec::new(),
             rows_by_ctx: BTreeMap::new(),
@@ -787,7 +909,7 @@ impl App {
             cli_kubeconfig: self.cli_kubeconfig.clone(),
             screen: match self.screen {
                 Screen::Overview => "overview".into(),
-                Screen::Resources => "resources".into(),
+                Screen::Resources | Screen::Containers => "resources".into(),
                 Screen::Utilization => "utilization".into(),
             },
             selected_contexts: self.selected_contexts.clone(),
@@ -983,6 +1105,11 @@ impl App {
         self.table_cursor = 0;
 
         let generation = self.watch_gen;
+        let label_selector = if self.active_kind.kind == "Pod" {
+            self.active_label_selector.as_ref().map(|(_, sel)| sel.clone())
+        } else {
+            None
+        };
         for ctx in &self.selected_contexts {
             self.synced_ctxs.insert(ctx.clone(), false);
             let h = k8s::spawn_watch(
@@ -991,6 +1118,7 @@ impl App {
                 ctx.clone(),
                 self.active_kind.clone(),
                 self.active_namespace.clone(),
+                label_selector.clone(),
                 self.tx.clone(),
             );
             self.watch_handles.push(h);
@@ -1202,6 +1330,8 @@ impl App {
         items.push(PaletteItem::Describe);
         items.push(PaletteItem::Containers);
         items.push(PaletteItem::Debug);
+        items.push(PaletteItem::ControlledPods);
+        items.push(PaletteItem::RevisionHistory);
 
         let q = query.trim().to_lowercase();
         if !q.is_empty() {
@@ -1366,6 +1496,7 @@ impl App {
                     namespace: mns,
                     kind: mk,
                     raw_lines,
+                    managed_fields_lines,
                     lines,
                     mode,
                     loading,
@@ -1376,9 +1507,48 @@ impl App {
                     if *mc == context && *mn == name && *mns == namespace && mk.kind == kind.kind {
                         *loading = false;
                         match result {
-                            Ok(yaml) => {
+                            Ok((yaml, mf)) => {
                                 *raw_lines = yaml.lines().map(ToString::to_string).collect();
-                                *lines = yaml_lines_for_mode(raw_lines, *mode);
+                                *managed_fields_lines = mf;
+                                *lines = if *mode == YamlViewMode::ManagedFields {
+                                    managed_fields_lines.clone()
+                                } else {
+                                    yaml_lines_for_mode(raw_lines, *mode)
+                                };
+                                *error = None;
+                            }
+                            Err(e) => *error = Some(e),
+                        }
+                    }
+                }
+            }
+            AppEvent::RevisionsLoaded {
+                context,
+                namespace,
+                kind,
+                name,
+                result,
+            } => {
+                if let Modal::RevisionHistory {
+                    context: mc,
+                    namespace: mns,
+                    kind: mk,
+                    name: mn,
+                    revisions,
+                    selected,
+                    diff_scroll,
+                    loading,
+                    error,
+                    ..
+                } = &mut self.modal
+                {
+                    if *mc == context && *mns == namespace && *mk == kind && *mn == name {
+                        *loading = false;
+                        match result {
+                            Ok(list) => {
+                                *revisions = list;
+                                *selected = 0;
+                                *diff_scroll = 0;
                                 *error = None;
                             }
                             Err(e) => *error = Some(e),
@@ -1492,24 +1662,79 @@ impl App {
                 pod,
                 result,
             } => {
-                if let Modal::ContainersView {
+                if let Some(cv) = &mut self.containers_view {
+                    if cv.context == context && cv.namespace == namespace && cv.pod == pod {
+                        cv.loading = false;
+                        match result {
+                            Ok(list) => {
+                                cv.containers = list;
+                                cv.error = None;
+                            }
+                            Err(e) => cv.error = Some(e),
+                        }
+                    }
+                }
+            }
+            AppEvent::WorkloadPodsLoaded {
+                context,
+                namespace,
+                kind,
+                name,
+                result,
+            } => {
+                if let Modal::PodPicker {
                     context: mc,
                     namespace: mns,
-                    pod: mp,
-                    containers,
+                    workload_kind: mk,
+                    workload_name: mn,
+                    pods,
+                    selected,
                     loading,
                     error,
                     ..
                 } = &mut self.modal
                 {
-                    if *mc == context && *mns == namespace && *mp == pod {
+                    if *mc == context && *mns == namespace && *mk == kind && *mn == name {
                         *loading = false;
                         match result {
-                            Ok(list) => {
-                                *containers = list;
-                                *error = None;
+                            Ok(data) => {
+                                if data.pods.is_empty() {
+                                    *pods = Vec::new();
+                                    *error = Some(format!("No controlled pods found for {kind}/{name}"));
+                                } else {
+                                    *pods = data.pods;
+                                    *selected = 0;
+                                    *error = None;
+                                }
                             }
                             Err(e) => *error = Some(e),
+                        }
+                    }
+                } else if self
+                    .pending_pod_nav
+                    .as_ref()
+                    .is_some_and(|(c, ns, k, n)| *c == context && *ns == namespace && *k == kind && *n == name)
+                {
+                    self.pending_pod_nav = None;
+                    match result {
+                        Ok(data) => {
+                            self.nav_back = Some(NavBackState {
+                                kind: self.active_kind.clone(),
+                                namespace: self.active_namespace.clone(),
+                                filter_text: self.filter_text.clone(),
+                                table_cursor: self.table_cursor,
+                                selected_contexts: self.selected_contexts.clone(),
+                            });
+                            if let Some(pod_kind) = self.available_kinds().into_iter().find(|k| k.kind == "Pod") {
+                                self.active_kind = pod_kind;
+                            }
+                            self.active_namespace = Some(namespace);
+                            self.active_label_selector = Some((format!("{kind}/{name}"), data.selector));
+                            self.filter_text.clear();
+                            self.open_single_cluster(context);
+                        }
+                        Err(e) => {
+                            self.set_toast(format!("Failed to load pods for {kind}/{name}: {e}"), true);
                         }
                     }
                 }
@@ -1697,7 +1922,7 @@ impl App {
                 return;
             }
             KeyCode::Char('?') => {
-                self.modal = Modal::Help;
+                self.modal = Modal::Help { scroll: 0 };
                 return;
             }
             KeyCode::Char('b') => {
@@ -1752,7 +1977,7 @@ impl App {
                 self.open_utilization();
                 return;
             }
-            KeyCode::Char('R') => {
+            KeyCode::Char('R') | KeyCode::F(5) => {
                 let report = self.state.reload();
                 let mut contexts = report.contexts;
                 apply_context_order(&mut contexts, &self.state.settings.read().context_order);
@@ -1761,8 +1986,19 @@ impl App {
                 self.probe_all_overview();
                 if self.screen == Screen::Resources {
                     self.refresh_metadata_and_watch();
+                } else if self.screen == Screen::Containers {
+                    if let Some(cv) = &mut self.containers_view {
+                        cv.loading = true;
+                        k8s::spawn_pod_containers(
+                            self.state.clone(),
+                            cv.context.clone(),
+                            cv.namespace.clone(),
+                            cv.pod.clone(),
+                            self.tx.clone(),
+                        );
+                    }
                 }
-                self.set_toast("Reloaded kubeconfig", false);
+                self.set_toast("Reloaded kubeconfig & refreshed credentials", false);
                 return;
             }
             _ => {}
@@ -1777,6 +2013,114 @@ impl App {
             Screen::Overview => self.handle_overview_key(key),
             Screen::Resources => self.handle_resources_key(key),
             Screen::Utilization => self.handle_utilization_key(key),
+            Screen::Containers => self.handle_containers_key(key),
+        }
+    }
+
+    fn handle_containers_key(&mut self, key: KeyEvent) {
+        let Some(cv) = &mut self.containers_view else {
+            self.screen = Screen::Resources;
+            return;
+        };
+        let mut open_logs: Option<(String, String, String, String, Vec<String>)> = None;
+        let mut open_shell: Option<(String, String, String, String)> = None;
+        let mut open_debug: Option<(String, String, String, Vec<String>, usize)> = None;
+        let mut open_pf: Option<(String, String, String)> = None;
+        match key.code {
+            KeyCode::Esc | KeyCode::Backspace => {
+                self.containers_view = None;
+                self.screen = Screen::Resources;
+                return;
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                if self.show_sidebar {
+                    self.focus = Focus::Sidebar;
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') if !cv.loading && !cv.containers.is_empty() => {
+                cv.selected = cv.selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') if !cv.loading && !cv.containers.is_empty() => {
+                if cv.selected + 1 < cv.containers.len() {
+                    cv.selected += 1;
+                }
+            }
+            KeyCode::Char('g') if !cv.loading && !cv.containers.is_empty() => {
+                cv.selected = 0;
+            }
+            KeyCode::Char('G') if !cv.loading && !cv.containers.is_empty() => {
+                cv.selected = cv.containers.len() - 1;
+            }
+            KeyCode::Char('l') | KeyCode::Enter if !cv.loading && !cv.containers.is_empty() => {
+                if let Some(c) = cv.containers.get(cv.selected) {
+                    let all_names = cv.containers.iter().map(|x| x.name.clone()).collect();
+                    open_logs = Some((
+                        cv.context.clone(),
+                        cv.namespace.clone(),
+                        cv.pod.clone(),
+                        c.name.clone(),
+                        all_names,
+                    ));
+                }
+            }
+            KeyCode::Char('s') if !cv.loading && !cv.containers.is_empty() => {
+                if let Some(c) = cv.containers.get(cv.selected) {
+                    open_shell = Some((
+                        cv.context.clone(),
+                        cv.namespace.clone(),
+                        cv.pod.clone(),
+                        c.name.clone(),
+                    ));
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Char('X') if !cv.loading && !cv.containers.is_empty() => {
+                let all_names = cv.containers.iter().map(|x| x.name.clone()).collect();
+                open_debug = Some((
+                    cv.context.clone(),
+                    cv.namespace.clone(),
+                    cv.pod.clone(),
+                    all_names,
+                    cv.selected + 1,
+                ));
+            }
+            KeyCode::Char('F') => {
+                open_pf = Some((cv.context.clone(), cv.namespace.clone(), cv.pod.clone()));
+            }
+            KeyCode::Char('r') => {
+                cv.loading = true;
+                k8s::spawn_pod_containers(
+                    self.state.clone(),
+                    cv.context.clone(),
+                    cv.namespace.clone(),
+                    cv.pod.clone(),
+                    self.tx.clone(),
+                );
+            }
+            _ => {}
+        }
+        if let Some((ctx, ns, p, chosen, all)) = open_logs {
+            self.open_logs_viewer_with_containers(ctx, ns, p, Some(chosen), all);
+        } else if let Some((ctx, ns, p, chosen)) = open_shell {
+            self.pending_external = Some(PendingExternal::Shell {
+                context: ctx,
+                namespace: ns,
+                pod: p,
+                container: Some(chosen),
+            });
+        } else if let Some((ctx, ns, p, all, target_idx)) = open_debug {
+            self.modal = Modal::DebugPrompt {
+                context: ctx,
+                namespace: Some(ns),
+                name: p,
+                is_node: false,
+                selected_preset: 0,
+                custom_image: String::new(),
+                containers: all,
+                selected_target: target_idx,
+                focus_target: false,
+            };
+        } else if let Some((ctx, ns, p)) = open_pf {
+            self.open_port_forward_prompt(ctx, ns, "Pod".into(), p);
         }
     }
 
@@ -1863,6 +2207,7 @@ impl App {
                         if let Some(k) = self.available_kinds().into_iter().find(|k| k.kind == "Pod") {
                             self.active_kind = k;
                         }
+                        self.active_label_selector = None;
                         self.active_namespace = Some(pod.namespace.clone());
                         self.filter_text = pod.name.clone();
                         self.open_single_cluster(ctx.clone());
@@ -2004,6 +2349,7 @@ impl App {
                         {
                             self.active_kind = k;
                         }
+                        self.active_label_selector = None;
                         self.active_namespace = ns;
                         self.filter_text = name;
                         self.open_single_cluster(ctx);
@@ -2089,6 +2435,17 @@ impl App {
                 if !self.filter_text.is_empty() {
                     self.filter_text.clear();
                     self.table_cursor = 0;
+                } else if let Some(prev) = self.nav_back.take() {
+                    self.active_kind = prev.kind;
+                    self.active_namespace = prev.namespace;
+                    self.filter_text = prev.filter_text;
+                    self.selected_contexts = prev.selected_contexts;
+                    self.active_label_selector = None;
+                    self.refresh_metadata_and_watch();
+                    self.table_cursor = prev.table_cursor;
+                } else if self.active_label_selector.is_some() {
+                    self.active_label_selector = None;
+                    self.restart_watch();
                 }
             }
             KeyCode::Char('n') => {
@@ -2117,8 +2474,17 @@ impl App {
                 };
                 self.set_toast(label, false);
             }
-            KeyCode::Enter | KeyCode::Char('y') => {
+            KeyCode::Char('y') => {
                 if let Some(tr) = rows.get(self.table_cursor) {
+                    self.open_yaml_viewer(tr.context.clone(), tr.row.namespace.clone(), tr.row.name.clone(), YamlViewMode::Raw);
+                }
+            }
+            KeyCode::Enter => {
+                if self.active_kind.kind == "Pod" {
+                    self.trigger_containers(rows.get(self.table_cursor));
+                } else if self.is_workload_with_pods() {
+                    self.trigger_controlled_pods(rows.get(self.table_cursor));
+                } else if let Some(tr) = rows.get(self.table_cursor) {
                     self.open_yaml_viewer(tr.context.clone(), tr.row.namespace.clone(), tr.row.name.clone(), YamlViewMode::Raw);
                 }
             }
@@ -2138,76 +2504,19 @@ impl App {
                 }
             }
             KeyCode::Char('l') => {
-                if self.active_kind.kind == "Pod" {
-                    if let Some(tr) = rows.get(self.table_cursor) {
-                        if let Some(ns) = tr.row.namespace.clone() {
-                            self.open_container_picker(tr.context.clone(), ns, tr.row.name.clone(), ContainerPurpose::Logs);
-                        }
-                    }
-                } else {
-                    self.set_toast("Logs are available for Pods", true);
-                }
+                self.trigger_logs(rows.get(self.table_cursor));
             }
             KeyCode::Char('s') => {
-                if self.active_kind.kind == "Pod" {
-                    if let Some(tr) = rows.get(self.table_cursor) {
-                        if let Some(ns) = tr.row.namespace.clone() {
-                            self.open_container_picker(tr.context.clone(), ns, tr.row.name.clone(), ContainerPurpose::Shell);
-                        }
-                    }
-                } else {
-                    self.set_toast("Shell is available for Pods", true);
-                }
+                self.trigger_shell(rows.get(self.table_cursor));
             }
             KeyCode::Char('X') => {
-                if self.active_kind.kind == "Pod" {
-                    if let Some(tr) = rows.get(self.table_cursor) {
-                        if let Some(ns) = tr.row.namespace.clone() {
-                            self.open_debug_prompt(tr.context.clone(), Some(ns), tr.row.name.clone(), false);
-                        }
-                    }
-                } else if self.active_kind.kind == "Node" {
-                    if let Some(tr) = rows.get(self.table_cursor) {
-                        self.open_debug_prompt(tr.context.clone(), None, tr.row.name.clone(), true);
-                    }
-                } else {
-                    self.set_toast("Debug container is available for Pods and Nodes", true);
-                }
+                self.trigger_debug(rows.get(self.table_cursor));
             }
             KeyCode::Char('F') => {
-                if matches!(self.active_kind.kind.as_str(), "Pod" | "Service") {
-                    if let Some(tr) = rows.get(self.table_cursor) {
-                        if let Some(ns) = tr.row.namespace.clone() {
-                            let active = k8s::list_port_forwards(&self.state);
-                            let ctx = tr.context.clone();
-                            let kind = self.active_kind.kind.clone();
-                            let name = tr.row.name.clone();
-                            self.modal = Modal::PortForwardPrompt {
-                                context: ctx.clone(),
-                                namespace: ns.clone(),
-                                kind: kind.clone(),
-                                name: name.clone(),
-                                input: String::new(),
-                                ports: Vec::new(),
-                                ports_loading: true,
-                                selected_port: 0,
-                                active,
-                                selected_active: 0,
-                                focus_active: false,
-                            };
-                            k8s::spawn_available_ports(
-                                self.state.clone(),
-                                ctx,
-                                ns,
-                                kind,
-                                name,
-                                self.tx.clone(),
-                            );
-                        }
-                    }
-                } else {
-                    self.set_toast("Port-forward is available for Pods and Services", true);
-                }
+                self.trigger_port_forward(rows.get(self.table_cursor));
+            }
+            KeyCode::Char('H') => {
+                self.trigger_revision_history(rows.get(self.table_cursor));
             }
             KeyCode::Char('E') => {
                 if let Some(tr) = rows.get(self.table_cursor) {
@@ -2281,13 +2590,7 @@ impl App {
             }
 
             KeyCode::Char('c') => {
-                if self.active_kind.kind == "Pod" {
-                    if let Some(tr) = rows.get(self.table_cursor) {
-                        if let Some(ns) = tr.row.namespace.clone() {
-                            self.open_containers_view(tr.context.clone(), ns, tr.row.name.clone());
-                        }
-                    }
-                } else if self.active_kind.kind == "Node" {
+                if self.active_kind.kind == "Node" {
                     if let Some(tr) = rows.get(self.table_cursor) {
                         let cordoned = tr
                             .row
@@ -2303,18 +2606,12 @@ impl App {
                             typed: String::new(),
                         };
                     }
+                } else {
+                    self.trigger_containers(rows.get(self.table_cursor));
                 }
             }
             KeyCode::Char('C') => {
-                if self.active_kind.kind == "Pod" {
-                    if let Some(tr) = rows.get(self.table_cursor) {
-                        if let Some(ns) = tr.row.namespace.clone() {
-                            self.open_containers_view(tr.context.clone(), ns, tr.row.name.clone());
-                        }
-                    }
-                } else {
-                    self.set_toast("Containers view is available for Pods", true);
-                }
+                self.trigger_containers(rows.get(self.table_cursor));
             }
 
             KeyCode::Char('p') => {
@@ -2333,6 +2630,13 @@ impl App {
                             };
                         }
                     }
+                } else {
+                    self.trigger_controlled_pods(rows.get(self.table_cursor));
+                }
+            }
+            KeyCode::Right => {
+                if matches!(self.active_kind.kind.as_str(), "Deployment" | "StatefulSet") {
+                    self.trigger_controlled_pods(rows.get(self.table_cursor));
                 }
             }
 
@@ -2349,6 +2653,8 @@ impl App {
         let len = builtins.len() as isize;
         let next = ((pos + delta).rem_euclid(len)) as usize;
         self.active_kind = builtins[next].clone();
+        self.active_label_selector = None;
+        self.nav_back = None;
         self.restart_watch();
     }
 
@@ -2366,10 +2672,14 @@ impl App {
             namespace: namespace.clone(),
             name: name.clone(),
             raw_lines: Vec::new(),
+            managed_fields_lines: Vec::new(),
             lines: Vec::new(),
             mode,
             fullscreen: false,
             scroll: 0,
+            search_active: false,
+            search_text: String::new(),
+            search_match: None,
             loading: true,
             error: None,
         };
@@ -2423,7 +2733,8 @@ impl App {
     }
 
     fn open_containers_view(&mut self, context: String, namespace: String, pod: String) {
-        self.modal = Modal::ContainersView {
+        self.modal = Modal::None;
+        self.containers_view = Some(ContainersViewState {
             context: context.clone(),
             namespace: namespace.clone(),
             pod: pod.clone(),
@@ -2431,7 +2742,9 @@ impl App {
             selected: 0,
             loading: true,
             error: None,
-        };
+        });
+        self.screen = Screen::Containers;
+        self.focus = Focus::Main;
         k8s::spawn_pod_containers(self.state.clone(), context, namespace, pod, self.tx.clone());
     }
 
@@ -2452,6 +2765,267 @@ impl App {
             loading: true,
         };
         k8s::spawn_containers(self.state.clone(), context, namespace, pod, self.tx.clone());
+    }
+
+    fn open_port_forward_prompt(
+        &mut self,
+        context: String,
+        namespace: String,
+        kind: String,
+        name: String,
+    ) {
+        let active = k8s::list_port_forwards(&self.state);
+        self.modal = Modal::PortForwardPrompt {
+            context: context.clone(),
+            namespace: namespace.clone(),
+            kind: kind.clone(),
+            name: name.clone(),
+            input: String::new(),
+            ports: Vec::new(),
+            ports_loading: true,
+            selected_port: 0,
+            active,
+            selected_active: 0,
+            focus_active: false,
+        };
+        k8s::spawn_available_ports(self.state.clone(), context, namespace, kind, name, self.tx.clone());
+    }
+
+    fn open_pod_picker(
+        &mut self,
+        context: String,
+        namespace: String,
+        workload_kind: String,
+        workload_name: String,
+        purpose: PodPurpose,
+    ) {
+        self.modal = Modal::PodPicker {
+            context: context.clone(),
+            namespace: namespace.clone(),
+            workload_kind: workload_kind.clone(),
+            workload_name: workload_name.clone(),
+            purpose,
+            pods: Vec::new(),
+            selected: 0,
+            loading: true,
+            error: None,
+        };
+        k8s::spawn_workload_pods(
+            self.state.clone(),
+            context,
+            namespace,
+            workload_kind,
+            workload_name,
+            self.tx.clone(),
+        );
+    }
+
+    fn launch_pod_purpose(
+        &mut self,
+        purpose: PodPurpose,
+        context: String,
+        namespace: String,
+        pod: String,
+    ) {
+        match purpose {
+            PodPurpose::Logs => self.open_container_picker(context, namespace, pod, ContainerPurpose::Logs),
+            PodPurpose::Shell => self.open_container_picker(context, namespace, pod, ContainerPurpose::Shell),
+            PodPurpose::Containers => self.open_containers_view(context, namespace, pod),
+            PodPurpose::Debug => self.open_debug_prompt(context, Some(namespace), pod, false),
+            PodPurpose::PortForward => self.open_port_forward_prompt(context, namespace, "Pod".into(), pod),
+        }
+    }
+
+    fn is_workload_with_pods(&self) -> bool {
+        matches!(self.active_kind.kind.as_str(), "Deployment" | "StatefulSet")
+    }
+
+    fn trigger_logs(&mut self, row: Option<&TableRow>) {
+        if self.active_kind.kind == "Pod" {
+            if let Some(tr) = row {
+                if let Some(ns) = tr.row.namespace.clone() {
+                    self.open_container_picker(tr.context.clone(), ns, tr.row.name.clone(), ContainerPurpose::Logs);
+                }
+            }
+        } else if self.is_workload_with_pods() {
+            if let Some(tr) = row {
+                if let Some(ns) = tr.row.namespace.clone() {
+                    self.open_pod_picker(
+                        tr.context.clone(),
+                        ns,
+                        self.active_kind.kind.clone(),
+                        tr.row.name.clone(),
+                        PodPurpose::Logs,
+                    );
+                }
+            }
+        } else {
+            self.set_toast("Logs are available for Pods, Deployments, and StatefulSets", true);
+        }
+    }
+
+    fn trigger_shell(&mut self, row: Option<&TableRow>) {
+        if self.active_kind.kind == "Pod" {
+            if let Some(tr) = row {
+                if let Some(ns) = tr.row.namespace.clone() {
+                    self.open_container_picker(tr.context.clone(), ns, tr.row.name.clone(), ContainerPurpose::Shell);
+                }
+            }
+        } else if self.is_workload_with_pods() {
+            if let Some(tr) = row {
+                if let Some(ns) = tr.row.namespace.clone() {
+                    self.open_pod_picker(
+                        tr.context.clone(),
+                        ns,
+                        self.active_kind.kind.clone(),
+                        tr.row.name.clone(),
+                        PodPurpose::Shell,
+                    );
+                }
+            }
+        } else {
+            self.set_toast("Shell is available for Pods, Deployments, and StatefulSets", true);
+        }
+    }
+
+    fn trigger_debug(&mut self, row: Option<&TableRow>) {
+        if self.active_kind.kind == "Pod" {
+            if let Some(tr) = row {
+                if let Some(ns) = tr.row.namespace.clone() {
+                    self.open_debug_prompt(tr.context.clone(), Some(ns), tr.row.name.clone(), false);
+                }
+            }
+        } else if self.active_kind.kind == "Node" {
+            if let Some(tr) = row {
+                self.open_debug_prompt(tr.context.clone(), None, tr.row.name.clone(), true);
+            }
+        } else if self.is_workload_with_pods() {
+            if let Some(tr) = row {
+                if let Some(ns) = tr.row.namespace.clone() {
+                    self.open_pod_picker(
+                        tr.context.clone(),
+                        ns,
+                        self.active_kind.kind.clone(),
+                        tr.row.name.clone(),
+                        PodPurpose::Debug,
+                    );
+                }
+            }
+        } else {
+            self.set_toast("Debug container is available for Pods, Nodes, Deployments, and StatefulSets", true);
+        }
+    }
+
+    fn trigger_port_forward(&mut self, row: Option<&TableRow>) {
+        if matches!(self.active_kind.kind.as_str(), "Pod" | "Service") {
+            if let Some(tr) = row {
+                if let Some(ns) = tr.row.namespace.clone() {
+                    self.open_port_forward_prompt(
+                        tr.context.clone(),
+                        ns,
+                        self.active_kind.kind.clone(),
+                        tr.row.name.clone(),
+                    );
+                }
+            }
+        } else if self.is_workload_with_pods() {
+            if let Some(tr) = row {
+                if let Some(ns) = tr.row.namespace.clone() {
+                    self.open_pod_picker(
+                        tr.context.clone(),
+                        ns,
+                        self.active_kind.kind.clone(),
+                        tr.row.name.clone(),
+                        PodPurpose::PortForward,
+                    );
+                }
+            }
+        } else {
+            self.set_toast("Port-forward is available for Pods, Services, Deployments, and StatefulSets", true);
+        }
+    }
+
+    fn trigger_containers(&mut self, row: Option<&TableRow>) {
+        if self.active_kind.kind == "Pod" {
+            if let Some(tr) = row {
+                if let Some(ns) = tr.row.namespace.clone() {
+                    self.open_containers_view(tr.context.clone(), ns, tr.row.name.clone());
+                }
+            } else {
+                self.set_toast("No pod selected", true);
+            }
+        } else if self.is_workload_with_pods() {
+            if let Some(tr) = row {
+                if let Some(ns) = tr.row.namespace.clone() {
+                    self.open_pod_picker(
+                        tr.context.clone(),
+                        ns,
+                        self.active_kind.kind.clone(),
+                        tr.row.name.clone(),
+                        PodPurpose::Containers,
+                    );
+                }
+            } else {
+                self.set_toast("No workload selected", true);
+            }
+        } else {
+            self.set_toast("Containers view is available for Pods, Deployments, and StatefulSets", true);
+        }
+    }
+
+    fn trigger_controlled_pods(&mut self, row: Option<&TableRow>) {
+        if self.is_workload_with_pods() {
+            if let Some(tr) = row {
+                if let Some(ns) = tr.row.namespace.clone() {
+                    let kind = self.active_kind.kind.clone();
+                    let name = tr.row.name.clone();
+                    let ctx = tr.context.clone();
+                    self.pending_pod_nav = Some((ctx.clone(), ns.clone(), kind.clone(), name.clone()));
+                    self.set_toast(format!("Loading controlled pods for {kind}/{name}..."), false);
+                    k8s::spawn_workload_pods(self.state.clone(), ctx, ns, kind, name, self.tx.clone());
+                }
+            } else {
+                self.set_toast("No workload selected", true);
+            }
+        } else {
+            self.set_toast("Controlled pods navigation is available for Deployments and StatefulSets", true);
+        }
+    }
+
+    fn trigger_revision_history(&mut self, row: Option<&TableRow>) {
+        if matches!(
+            self.active_kind.kind.as_str(),
+            "Deployment" | "StatefulSet" | "DaemonSet"
+        ) {
+            if let Some(tr) = row {
+                if let Some(ns) = tr.row.namespace.clone() {
+                    let ctx = tr.context.clone();
+                    let kind = self.active_kind.kind.clone();
+                    let name = tr.row.name.clone();
+                    self.modal = Modal::RevisionHistory {
+                        context: ctx.clone(),
+                        namespace: ns.clone(),
+                        kind: kind.clone(),
+                        name: name.clone(),
+                        revisions: Vec::new(),
+                        selected: 0,
+                        diff_scroll: 0,
+                        focus_diff: false,
+                        show_full: false,
+                        loading: true,
+                        error: None,
+                    };
+                    k8s::spawn_revisions(self.state.clone(), ctx, ns, kind, name, self.tx.clone());
+                }
+            } else {
+                self.set_toast("No workload selected", true);
+            }
+        } else {
+            self.set_toast(
+                "Revision history is available for Deployments, StatefulSets, and DaemonSets",
+                true,
+            );
+        }
     }
 
     fn launch_container_purpose(
@@ -2614,11 +3188,18 @@ impl App {
     fn handle_modal_key(&mut self, key: KeyEvent) {
         match &mut self.modal {
             Modal::None => {}
-            Modal::Help => {
-                if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?') | KeyCode::Char('q')) {
+            Modal::Help { scroll } => match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?') | KeyCode::Char('q') => {
                     self.modal = Modal::None;
                 }
-            }
+                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                KeyCode::PageDown => *scroll = scroll.saturating_add(10),
+                KeyCode::Char('g') => *scroll = 0,
+                KeyCode::Char('G') => *scroll = usize::MAX,
+                _ => {}
+            },
             Modal::CommandPalette { query, selected } => match key.code {
                 KeyCode::Esc => self.modal = Modal::None,
                 KeyCode::Up => *selected = selected.saturating_sub(1),
@@ -2655,6 +3236,8 @@ impl App {
                             }
                             PaletteItem::Kind(k) => {
                                 self.active_kind = k;
+                                self.active_label_selector = None;
+                                self.nav_back = None;
                                 if self.selected_contexts.is_empty() {
                                     if let Some(c) = self.contexts.first().map(|x| x.name.clone()) {
                                         self.selected_contexts = vec![c];
@@ -2702,48 +3285,20 @@ impl App {
                                 }
                             }
                             PaletteItem::Containers => {
-                                if self.active_kind.kind == "Pod" {
-                                    let rows = self.filtered_rows();
-                                    if let Some(tr) = rows.get(self.table_cursor) {
-                                        if let Some(ns) = tr.row.namespace.clone() {
-                                            self.open_containers_view(
-                                                tr.context.clone(),
-                                                ns,
-                                                tr.row.name.clone(),
-                                            );
-                                        }
-                                    } else {
-                                        self.set_toast("No pod selected", true);
-                                    }
-                                } else {
-                                    self.set_toast("Containers view is available for Pods", true);
-                                }
+                                let rows = self.filtered_rows();
+                                self.trigger_containers(rows.get(self.table_cursor));
                             }
                             PaletteItem::Debug => {
                                 let rows = self.filtered_rows();
-                                if self.active_kind.kind == "Pod" {
-                                    if let Some(tr) = rows.get(self.table_cursor) {
-                                        if let Some(ns) = tr.row.namespace.clone() {
-                                            self.open_debug_prompt(
-                                                tr.context.clone(),
-                                                Some(ns),
-                                                tr.row.name.clone(),
-                                                false,
-                                            );
-                                        }
-                                    }
-                                } else if self.active_kind.kind == "Node" {
-                                    if let Some(tr) = rows.get(self.table_cursor) {
-                                        self.open_debug_prompt(
-                                            tr.context.clone(),
-                                            None,
-                                            tr.row.name.clone(),
-                                            true,
-                                        );
-                                    }
-                                } else {
-                                    self.set_toast("Debug container is available for Pods and Nodes", true);
-                                }
+                                self.trigger_debug(rows.get(self.table_cursor));
+                            }
+                            PaletteItem::ControlledPods => {
+                                let rows = self.filtered_rows();
+                                self.trigger_controlled_pods(rows.get(self.table_cursor));
+                            }
+                            PaletteItem::RevisionHistory => {
+                                let rows = self.filtered_rows();
+                                self.trigger_revision_history(rows.get(self.table_cursor));
                             }
                         }
                     } else {
@@ -2779,6 +3334,8 @@ impl App {
                     let items = self.filtered_namespaces(&q);
                     if let Some(ns) = items.get(sel).cloned() {
                         self.active_namespace = ns;
+                        self.active_label_selector = None;
+                        self.nav_back = None;
                         self.modal = Modal::None;
                         self.restart_watch();
                     }
@@ -2829,74 +3386,153 @@ impl App {
                 namespace,
                 name,
                 raw_lines,
+                managed_fields_lines,
                 lines,
                 mode,
                 fullscreen,
                 scroll,
+                search_active,
+                search_text,
+                search_match,
                 ..
-            } => match key.code {
-                KeyCode::Esc | KeyCode::Char('q') => self.modal = Modal::None,
-                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if *scroll + 1 < lines.len() {
-                        *scroll += 1;
+            } => {
+                if *search_active {
+                    match key.code {
+                        KeyCode::Esc => {
+                            *search_active = false;
+                            search_text.clear();
+                            *search_match = None;
+                        }
+                        KeyCode::Enter => {
+                            *search_active = false;
+                        }
+                        KeyCode::Backspace => {
+                            search_text.pop();
+                            let mut unused_follow = false;
+                            jump_log_search(lines, "", search_text, *scroll, true, search_match, scroll, &mut unused_follow);
+                        }
+                        KeyCode::Char(ch) => {
+                            search_text.push(ch);
+                            let mut unused_follow = false;
+                            jump_log_search(lines, "", search_text, *scroll, true, search_match, scroll, &mut unused_follow);
+                        }
+                        _ => {}
                     }
+                    return;
                 }
-                KeyCode::PageUp => *scroll = scroll.saturating_sub(20),
-                KeyCode::PageDown => {
-                    if !lines.is_empty() {
-                        *scroll = (*scroll + 20).min(lines.len() - 1);
+                match key.code {
+                    KeyCode::Esc => {
+                        if !search_text.is_empty() {
+                            search_text.clear();
+                            *search_match = None;
+                        } else {
+                            self.modal = Modal::None;
+                        }
                     }
-                }
-                KeyCode::Char('g') => *scroll = 0,
-                KeyCode::Char('G') => {
-                    if !lines.is_empty() {
-                        *scroll = lines.len() - 1;
+                    KeyCode::Char('q') => self.modal = Modal::None,
+                    KeyCode::Char('/') => {
+                        *search_active = true;
                     }
+                    KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        *search_active = true;
+                    }
+                    KeyCode::Char('n') if !search_text.trim().is_empty() => {
+                        let from = search_match.map(|i| i + 1).unwrap_or(*scroll);
+                        let mut unused_follow = false;
+                        jump_log_search(lines, "", search_text, from, true, search_match, scroll, &mut unused_follow);
+                    }
+                    KeyCode::Char('N') if !search_text.trim().is_empty() => {
+                        let from = search_match.unwrap_or(*scroll);
+                        let mut unused_follow = false;
+                        jump_log_search(lines, "", search_text, from, false, search_match, scroll, &mut unused_follow);
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if *scroll + 1 < lines.len() {
+                            *scroll += 1;
+                        }
+                    }
+                    KeyCode::PageUp => *scroll = scroll.saturating_sub(20),
+                    KeyCode::PageDown => {
+                        if !lines.is_empty() {
+                            *scroll = (*scroll + 20).min(lines.len() - 1);
+                        }
+                    }
+                    KeyCode::Char('g') => *scroll = 0,
+                    KeyCode::Char('G') => {
+                        if !lines.is_empty() {
+                            *scroll = lines.len() - 1;
+                        }
+                    }
+                    KeyCode::Char('x') => {
+                        *mode = if *mode == YamlViewMode::Decoded {
+                            YamlViewMode::Raw
+                        } else {
+                            YamlViewMode::Decoded
+                        };
+                        *lines = yaml_lines_for_mode(raw_lines, *mode);
+                        *scroll = if lines.is_empty() { 0 } else { (*scroll).min(lines.len() - 1) };
+                        if !search_text.trim().is_empty() {
+                            let mut unused_follow = false;
+                            jump_log_search(lines, "", search_text, 0, true, search_match, scroll, &mut unused_follow);
+                        }
+                    }
+                    KeyCode::Char('i') => {
+                        *mode = if *mode == YamlViewMode::Interpreted {
+                            YamlViewMode::Raw
+                        } else {
+                            YamlViewMode::Interpreted
+                        };
+                        *lines = yaml_lines_for_mode(raw_lines, *mode);
+                        *scroll = if lines.is_empty() { 0 } else { (*scroll).min(lines.len() - 1) };
+                        if !search_text.trim().is_empty() {
+                            let mut unused_follow = false;
+                            jump_log_search(lines, "", search_text, 0, true, search_match, scroll, &mut unused_follow);
+                        }
+                    }
+                    KeyCode::Char('m') => {
+                        *mode = if *mode == YamlViewMode::ManagedFields {
+                            YamlViewMode::Raw
+                        } else {
+                            YamlViewMode::ManagedFields
+                        };
+                        *lines = if *mode == YamlViewMode::ManagedFields {
+                            managed_fields_lines.clone()
+                        } else {
+                            yaml_lines_for_mode(raw_lines, *mode)
+                        };
+                        *scroll = if lines.is_empty() { 0 } else { (*scroll).min(lines.len() - 1) };
+                        if !search_text.trim().is_empty() {
+                            let mut unused_follow = false;
+                            jump_log_search(lines, "", search_text, 0, true, search_match, scroll, &mut unused_follow);
+                        }
+                    }
+                    KeyCode::Char('c') => {
+                        let count = lines.len();
+                        let content = lines.join("\n");
+                        copy_to_clipboard(&content);
+                        self.toast = Some((
+                            format!("Copied {count} lines to clipboard"),
+                            false,
+                            std::time::Instant::now(),
+                        ));
+                    }
+                    KeyCode::Char('z') => {
+                        *fullscreen = !*fullscreen;
+                    }
+                    KeyCode::Char('E') => {
+                        let yaml = raw_lines.join("\n");
+                        self.pending_external = Some(PendingExternal::EditYaml {
+                            context: context.clone(),
+                            kind: kind.clone(),
+                            namespace: namespace.clone(),
+                            name: name.clone(),
+                            yaml,
+                        });
+                    }
+                    _ => {}
                 }
-                KeyCode::Char('x') => {
-                    *mode = if *mode == YamlViewMode::Decoded {
-                        YamlViewMode::Raw
-                    } else {
-                        YamlViewMode::Decoded
-                    };
-                    *lines = yaml_lines_for_mode(raw_lines, *mode);
-                    *scroll = if lines.is_empty() { 0 } else { (*scroll).min(lines.len() - 1) };
-                }
-                KeyCode::Char('i') => {
-                    *mode = if *mode == YamlViewMode::Interpreted {
-                        YamlViewMode::Raw
-                    } else {
-                        YamlViewMode::Interpreted
-                    };
-                    *lines = yaml_lines_for_mode(raw_lines, *mode);
-                    *scroll = if lines.is_empty() { 0 } else { (*scroll).min(lines.len() - 1) };
-                }
-                KeyCode::Char('c') => {
-                    let count = lines.len();
-                    let content = lines.join("\n");
-                    copy_to_clipboard(&content);
-                    self.toast = Some((
-                        format!("Copied {count} lines to clipboard"),
-                        false,
-                        std::time::Instant::now(),
-                    ));
-                }
-                KeyCode::Char('z') => {
-                    *fullscreen = !*fullscreen;
-                }
-                KeyCode::Char('E') => {
-                    let yaml = raw_lines.join("\n");
-                    self.pending_external = Some(PendingExternal::EditYaml {
-                        context: context.clone(),
-                        kind: kind.clone(),
-                        namespace: namespace.clone(),
-                        name: name.clone(),
-                        yaml,
-                    });
-                }
-                _ => {}
-            },
+            }
             Modal::LogsViewer {
                 lines,
                 fullscreen,
@@ -3221,99 +3857,145 @@ impl App {
                     self.launch_container_purpose(p, ctx, ns, pod_name, chosen, all);
                 }
             }
-            Modal::ContainersView {
+            Modal::PodPicker {
                 context,
                 namespace,
-                pod,
-                containers,
+                purpose,
+                pods,
                 selected,
                 loading,
                 ..
             } => {
-                let mut open_logs: Option<(String, String, String, String, Vec<String>)> = None;
-                let mut open_shell: Option<(String, String, String, String)> = None;
-                let mut open_debug: Option<(String, String, String, Vec<String>, usize)> = None;
+                let mut launch: Option<(PodPurpose, String, String, String)> = None;
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('q') => {
                         self.modal = Modal::None;
                         return;
                     }
-                    KeyCode::Up | KeyCode::Char('k') if !*loading && !containers.is_empty() => {
+                    KeyCode::Up | KeyCode::Char('k') if !*loading && !pods.is_empty() => {
                         *selected = selected.saturating_sub(1);
                     }
-                    KeyCode::Down | KeyCode::Char('j') if !*loading && !containers.is_empty() => {
-                        if *selected + 1 < containers.len() {
+                    KeyCode::Down | KeyCode::Char('j') if !*loading && !pods.is_empty() => {
+                        if *selected + 1 < pods.len() {
                             *selected += 1;
                         }
                     }
-                    KeyCode::Char('l') | KeyCode::Enter if !*loading && !containers.is_empty() => {
-                        if let Some(c) = containers.get(*selected) {
-                            let all_names = containers.iter().map(|x| x.name.clone()).collect();
-                            open_logs = Some((
-                                context.clone(),
-                                namespace.clone(),
-                                pod.clone(),
-                                c.name.clone(),
-                                all_names,
-                            ));
+                    KeyCode::Char('g') if !*loading && !pods.is_empty() => {
+                        *selected = 0;
+                    }
+                    KeyCode::Char('G') if !*loading && !pods.is_empty() => {
+                        *selected = pods.len() - 1;
+                    }
+                    KeyCode::Enter if !*loading && !pods.is_empty() => {
+                        if let Some(chosen) = pods.get(*selected) {
+                            launch = Some((*purpose, context.clone(), namespace.clone(), chosen.name.clone()));
                         }
                     }
-                    KeyCode::Char('s') if !*loading && !containers.is_empty() => {
-                        if let Some(c) = containers.get(*selected) {
-                            open_shell = Some((
-                                context.clone(),
-                                namespace.clone(),
-                                pod.clone(),
-                                c.name.clone(),
-                            ));
+                    KeyCode::Char(ch) if !*loading && ('1'..='9').contains(&ch) => {
+                        let idx = (ch as usize) - ('1' as usize);
+                        if let Some(chosen) = pods.get(idx) {
+                            launch = Some((*purpose, context.clone(), namespace.clone(), chosen.name.clone()));
                         }
-                    }
-                    KeyCode::Char('d') | KeyCode::Char('X') if !*loading && !containers.is_empty() => {
-                        let all_names = containers.iter().map(|x| x.name.clone()).collect();
-                        open_debug = Some((
-                            context.clone(),
-                            namespace.clone(),
-                            pod.clone(),
-                            all_names,
-                            *selected + 1,
-                        ));
-                    }
-                    KeyCode::Char('r') => {
-                        *loading = true;
-                        k8s::spawn_pod_containers(
-                            self.state.clone(),
-                            context.clone(),
-                            namespace.clone(),
-                            pod.clone(),
-                            self.tx.clone(),
-                        );
                     }
                     _ => {}
                 }
-                if let Some((ctx, ns, p, chosen, all)) = open_logs {
-                    self.open_logs_viewer_with_containers(ctx, ns, p, Some(chosen), all);
-                } else if let Some((ctx, ns, p, chosen)) = open_shell {
-                    self.modal = Modal::None;
-                    self.pending_external = Some(PendingExternal::Shell {
-                        context: ctx,
-                        namespace: ns,
-                        pod: p,
-                        container: Some(chosen),
-                    });
-                } else if let Some((ctx, ns, p, all, target_idx)) = open_debug {
-                    self.modal = Modal::DebugPrompt {
-                        context: ctx,
-                        namespace: Some(ns),
-                        name: p,
-                        is_node: false,
-                        selected_preset: 0,
-                        custom_image: String::new(),
-                        containers: all,
-                        selected_target: target_idx,
-                        focus_target: false,
-                    };
+                if let Some((p, ctx, ns, pod_name)) = launch {
+                    self.launch_pod_purpose(p, ctx, ns, pod_name);
                 }
             }
+            Modal::RevisionHistory {
+                revisions,
+                selected,
+                diff_scroll,
+                focus_diff,
+                show_full,
+                loading,
+                ..
+            } => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => self.modal = Modal::None,
+                KeyCode::Tab if !*loading && !revisions.is_empty() => {
+                    *focus_diff = !*focus_diff;
+                }
+                KeyCode::Right | KeyCode::Char('l') if !*loading && !revisions.is_empty() => {
+                    *focus_diff = true;
+                }
+                KeyCode::Left | KeyCode::Char('h') if !*loading && !revisions.is_empty() => {
+                    *focus_diff = false;
+                }
+                KeyCode::Up | KeyCode::Char('k') if !*loading && !revisions.is_empty() => {
+                    if *focus_diff {
+                        *diff_scroll = diff_scroll.saturating_sub(1);
+                    } else {
+                        *selected = selected.saturating_sub(1);
+                        *diff_scroll = 0;
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') if !*loading && !revisions.is_empty() => {
+                    if *focus_diff {
+                        *diff_scroll = diff_scroll.saturating_add(1);
+                    } else if *selected + 1 < revisions.len() {
+                        *selected += 1;
+                        *diff_scroll = 0;
+                    }
+                }
+                KeyCode::Char('g') if !*loading && !revisions.is_empty() => {
+                    if *focus_diff {
+                        *diff_scroll = 0;
+                    } else {
+                        *selected = 0;
+                        *diff_scroll = 0;
+                    }
+                }
+                KeyCode::Char('G') if !*loading && !revisions.is_empty() => {
+                    if *focus_diff {
+                        *diff_scroll = usize::MAX;
+                    } else {
+                        *selected = revisions.len() - 1;
+                        *diff_scroll = 0;
+                    }
+                }
+                KeyCode::Char('K') => {
+                    *diff_scroll = diff_scroll.saturating_sub(3);
+                }
+                KeyCode::Char('J') => {
+                    *diff_scroll = diff_scroll.saturating_add(3);
+                }
+                KeyCode::PageUp => {
+                    *diff_scroll = diff_scroll.saturating_sub(10);
+                }
+                KeyCode::PageDown => {
+                    *diff_scroll = diff_scroll.saturating_add(10);
+                }
+                KeyCode::Char('f') | KeyCode::Enter if !*loading && !revisions.is_empty() => {
+                    *show_full = !*show_full;
+                    *diff_scroll = 0;
+                }
+                KeyCode::Char('c') if !*loading && !revisions.is_empty() => {
+                    if let Some(cur) = revisions.get(*selected) {
+                        let text = if *show_full {
+                            cur.yaml.clone()
+                        } else {
+                            let new_lines: Vec<String> = cur.yaml.lines().map(ToString::to_string).collect();
+                            let old_lines: Vec<String> = revisions
+                                .get(*selected + 1)
+                                .map(|prev| prev.yaml.lines().map(ToString::to_string).collect())
+                                .unwrap_or_default();
+                            compute_line_diff(&old_lines, &new_lines)
+                                .into_iter()
+                                .map(|d| match d {
+                                    DiffLine::Context(s) => format!("  {s}"),
+                                    DiffLine::Added(s) => format!("+ {s}"),
+                                    DiffLine::Removed(s) => format!("- {s}"),
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        };
+                        copy_to_clipboard(&text);
+                        self.set_toast("Copied revision diff/YAML to clipboard", false);
+                    }
+                }
+                _ => {}
+            },
             Modal::DebugPrompt {
                 context,
                 namespace,
@@ -4281,7 +4963,7 @@ mod tests {
             name: "db-creds".into(),
             namespace: Some("default".into()),
             kind: app.active_kind.clone(),
-            result: Ok(yaml.clone()),
+            result: Ok((yaml.clone(), vec!["2026-12-02T12:00:00Z  Apply  kubectl".into()])),
         });
 
         match &app.modal {
@@ -4792,13 +5474,10 @@ mod tests {
         app.rows_by_ctx.insert("ctx".into(), map);
 
         app.handle_key(KeyEvent::from(KeyCode::Char('c')));
+        assert_eq!(app.screen, Screen::Containers);
         assert!(matches!(
-            app.modal,
-            Modal::ContainersView {
-                ref pod,
-                loading: true,
-                ..
-            } if pod == "ingress-pod"
+            app.containers_view,
+            Some(ref cv) if cv.pod == "ingress-pod" && cv.loading
         ));
 
         app.handle_event(AppEvent::PodContainersLoaded {
@@ -4921,5 +5600,501 @@ mod tests {
         app.handle_key(KeyEvent::from(KeyCode::Enter));
         assert_eq!(app.selected_contexts, vec!["dev-ctx".to_string()]);
         assert_eq!(app.active_namespace, None);
+    }
+
+    #[tokio::test]
+    async fn workload_navigation_to_controlled_pods_and_esc_clears() {
+        let mut app = test_app();
+        app.screen = Screen::Resources;
+        app.selected_contexts = vec!["ctx".into()];
+        app.active_kind = KindRef {
+            group: "apps".into(),
+            version: "v1".into(),
+            kind: "Deployment".into(),
+            plural: "deployments".into(),
+            namespaced: true,
+            verbs: vec![],
+        };
+        let mut map = HashMap::new();
+        map.insert(
+            "dep-1".into(),
+            Row {
+                uid: "dep-1".into(),
+                name: "web".into(),
+                namespace: Some("prod".into()),
+                created: None,
+                last_restart: None,
+                cells: vec!["2/2".into()],
+                health: Health::Ok,
+            },
+        );
+        app.rows_by_ctx.insert("ctx".into(), map);
+
+        app.active_namespace = Some("all-ns".into());
+        app.filter_text = "web".into();
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(
+            app.pending_pod_nav,
+            Some(("ctx".into(), "prod".into(), "Deployment".into(), "web".into()))
+        );
+
+        app.handle_event(AppEvent::WorkloadPodsLoaded {
+            context: "ctx".into(),
+            namespace: "prod".into(),
+            kind: "Deployment".into(),
+            name: "web".into(),
+            result: Ok(k8s::WorkloadPodsData {
+                selector: "app=web".into(),
+                pods: vec![],
+            }),
+        });
+
+        assert_eq!(app.active_kind.kind, "Pod");
+        assert_eq!(app.active_namespace.as_deref(), Some("prod"));
+        assert_eq!(app.filter_text, "");
+        assert_eq!(
+            app.active_label_selector,
+            Some(("Deployment/web".into(), "app=web".into()))
+        );
+
+        // Esc returns back to the Deployment view with its previous namespace and filter
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(app.active_kind.kind, "Deployment");
+        assert_eq!(app.active_namespace.as_deref(), Some("all-ns"));
+        assert_eq!(app.filter_text, "web");
+        assert_eq!(app.active_label_selector, None);
+    }
+
+    #[tokio::test]
+    async fn workload_ops_prompt_pod_and_container_selection() {
+        let mut app = test_app();
+        app.screen = Screen::Resources;
+        app.selected_contexts = vec!["ctx".into()];
+        app.active_kind = KindRef {
+            group: "apps".into(),
+            version: "v1".into(),
+            kind: "StatefulSet".into(),
+            plural: "statefulsets".into(),
+            namespaced: true,
+            verbs: vec![],
+        };
+        let mut map = HashMap::new();
+        map.insert(
+            "sts-1".into(),
+            Row {
+                uid: "sts-1".into(),
+                name: "db".into(),
+                namespace: Some("data".into()),
+                created: None,
+                last_restart: None,
+                cells: vec!["2/2".into()],
+                health: Health::Ok,
+            },
+        );
+        app.rows_by_ctx.insert("ctx".into(), map);
+
+        let sample_pods = || {
+            Ok(k8s::WorkloadPodsData {
+                selector: "app=db".into(),
+                pods: vec![
+                    k8s::ControlledPodInfo {
+                        name: "db-0".into(),
+                        phase: "Running".into(),
+                        ready: "2/2".into(),
+                        restarts: 0,
+                        node: "node-a".into(),
+                    },
+                    k8s::ControlledPodInfo {
+                        name: "db-1".into(),
+                        phase: "Running".into(),
+                        ready: "2/2".into(),
+                        restarts: 1,
+                        node: "node-b".into(),
+                    },
+                ],
+            })
+        };
+
+        // 1. Logs ('l') -> PodPicker -> select db-1 -> ContainerPicker -> select sidecar -> LogsViewer
+        app.handle_key(KeyEvent::from(KeyCode::Char('l')));
+        assert!(matches!(
+            app.modal,
+            Modal::PodPicker {
+                purpose: PodPurpose::Logs,
+                loading: true,
+                ..
+            }
+        ));
+        app.handle_event(AppEvent::WorkloadPodsLoaded {
+            context: "ctx".into(),
+            namespace: "data".into(),
+            kind: "StatefulSet".into(),
+            name: "db".into(),
+            result: sample_pods(),
+        });
+        app.handle_key(KeyEvent::from(KeyCode::Char('2')));
+        assert!(matches!(
+            app.modal,
+            Modal::ContainerPicker {
+                ref pod,
+                purpose: ContainerPurpose::Logs,
+                loading: true,
+                ..
+            } if pod == "db-1"
+        ));
+        app.handle_event(AppEvent::ContainersLoaded {
+            context: "ctx".into(),
+            namespace: "data".into(),
+            pod: "db-1".into(),
+            containers: vec!["postgres".into(), "metrics".into()],
+        });
+        app.handle_key(KeyEvent::from(KeyCode::Char('2')));
+        assert!(matches!(
+            app.modal,
+            Modal::LogsViewer {
+                ref pod,
+                container: Some(ref c),
+                ..
+            } if pod == "db-1" && c == "metrics"
+        ));
+
+        // 2. Shell ('s') -> PodPicker -> select db-0 -> ContainerPicker -> PendingExternal::Shell
+        app.modal = Modal::None;
+        app.handle_key(KeyEvent::from(KeyCode::Char('s')));
+        app.handle_event(AppEvent::WorkloadPodsLoaded {
+            context: "ctx".into(),
+            namespace: "data".into(),
+            kind: "StatefulSet".into(),
+            name: "db".into(),
+            result: sample_pods(),
+        });
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(
+            app.modal,
+            Modal::ContainerPicker {
+                ref pod,
+                purpose: ContainerPurpose::Shell,
+                ..
+            } if pod == "db-0"
+        ));
+        app.handle_event(AppEvent::ContainersLoaded {
+            context: "ctx".into(),
+            namespace: "data".into(),
+            pod: "db-0".into(),
+            containers: vec!["postgres".into()],
+        });
+        assert!(matches!(
+            app.pending_external,
+            Some(PendingExternal::Shell {
+                ref pod,
+                container: Some(ref c),
+                ..
+            }) if pod == "db-0" && c == "postgres"
+        ));
+
+        // 3. Port-Forward ('F') -> PodPicker -> select db-1 -> PortForwardPrompt for Pod db-1
+        app.modal = Modal::None;
+        app.handle_key(KeyEvent::from(KeyCode::Char('F')));
+        app.handle_event(AppEvent::WorkloadPodsLoaded {
+            context: "ctx".into(),
+            namespace: "data".into(),
+            kind: "StatefulSet".into(),
+            name: "db".into(),
+            result: sample_pods(),
+        });
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(
+            app.modal,
+            Modal::PortForwardPrompt {
+                ref kind,
+                ref name,
+                ..
+            } if kind == "Pod" && name == "db-1"
+        ));
+
+        // 4. Containers ('c') -> PodPicker -> select db-0 -> Screen::Containers for db-0 -> Esc exits back
+        app.modal = Modal::None;
+        app.handle_key(KeyEvent::from(KeyCode::Char('c')));
+        app.handle_event(AppEvent::WorkloadPodsLoaded {
+            context: "ctx".into(),
+            namespace: "data".into(),
+            kind: "StatefulSet".into(),
+            name: "db".into(),
+            result: sample_pods(),
+        });
+        app.handle_key(KeyEvent::from(KeyCode::Char('1')));
+        assert_eq!(app.screen, Screen::Containers);
+        assert!(matches!(
+            app.containers_view,
+            Some(ref cv) if cv.pod == "db-0"
+        ));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(app.screen, Screen::Resources);
+        assert!(app.containers_view.is_none());
+
+        // Pressing 'y' on StatefulSet still opens YamlViewer
+        app.modal = Modal::None;
+        app.handle_key(KeyEvent::from(KeyCode::Char('y')));
+        assert!(matches!(app.modal, Modal::YamlViewer { .. }));
+
+        // 5. Debug ('X') -> PodPicker -> select db-0 -> DebugPrompt for db-0
+        app.modal = Modal::None;
+        app.handle_key(KeyEvent::from(KeyCode::Char('X')));
+        app.handle_event(AppEvent::WorkloadPodsLoaded {
+            context: "ctx".into(),
+            namespace: "data".into(),
+            kind: "StatefulSet".into(),
+            name: "db".into(),
+            result: sample_pods(),
+        });
+        app.handle_key(KeyEvent::from(KeyCode::Char('1')));
+        assert!(matches!(
+            app.modal,
+            Modal::DebugPrompt {
+                ref name,
+                is_node: false,
+                ..
+            } if name == "db-0"
+        ));
+    }
+
+    #[tokio::test]
+    async fn yaml_viewer_search_jumps_next_prev_and_esc_clears() {
+        let mut app = test_app();
+        app.modal = Modal::YamlViewer {
+            context: "ctx".into(),
+            kind: KindRef {
+                group: "".into(),
+                version: "v1".into(),
+                kind: "Pod".into(),
+                plural: "pods".into(),
+                namespaced: true,
+                verbs: vec![],
+            },
+            namespace: Some("default".into()),
+            name: "web".into(),
+            raw_lines: vec![
+                "apiVersion: v1".into(),
+                "kind: Pod".into(),
+                "spec:".into(),
+                "  containers:".into(),
+                "    - name: nginx".into(),
+                "      image: nginx:1.25".into(),
+            ],
+            managed_fields_lines: vec![
+                "2026-12-02T12:00:00Z  Apply  kubectl".into(),
+                "  spec.containers".into(),
+            ],
+            lines: vec![
+                "apiVersion: v1".into(),
+                "kind: Pod".into(),
+                "spec:".into(),
+                "  containers:".into(),
+                "    - name: nginx".into(),
+                "      image: nginx:1.25".into(),
+            ],
+            mode: YamlViewMode::Raw,
+            fullscreen: false,
+            scroll: 0,
+            search_active: false,
+            search_text: String::new(),
+            search_match: None,
+            loading: false,
+            error: None,
+        };
+
+        // '/' activates search and typing jumps to first match (line 4: "- name: nginx")
+        app.handle_key(KeyEvent::from(KeyCode::Char('/')));
+        for ch in "nginx".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(
+            app.modal,
+            Modal::YamlViewer {
+                search_active: false,
+                search_match: Some(4),
+                scroll: 4,
+                ..
+            }
+        ));
+
+        // 'n' jumps to next match (line 5)
+        app.handle_key(KeyEvent::from(KeyCode::Char('n')));
+        assert!(matches!(
+            app.modal,
+            Modal::YamlViewer {
+                search_match: Some(5),
+                scroll: 5,
+                ..
+            }
+        ));
+
+        // 'N' jumps back to previous match (line 4)
+        app.handle_key(KeyEvent::from(KeyCode::Char('N')));
+        assert!(matches!(
+            app.modal,
+            Modal::YamlViewer {
+                search_match: Some(4),
+                scroll: 4,
+                ..
+            }
+        ));
+
+        // First Esc clears search; second Esc closes YamlViewer
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(matches!(
+            app.modal,
+            Modal::YamlViewer {
+                ref search_text,
+                search_match: None,
+                ..
+            } if search_text.is_empty()
+        ));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[tokio::test]
+    async fn yaml_viewer_m_toggles_managed_fields_timeline() {
+        let mut app = test_app();
+        app.modal = Modal::YamlViewer {
+            context: "ctx".into(),
+            kind: KindRef {
+                group: "".into(),
+                version: "v1".into(),
+                kind: "Pod".into(),
+                plural: "pods".into(),
+                namespaced: true,
+                verbs: vec![],
+            },
+            namespace: Some("default".into()),
+            name: "web".into(),
+            raw_lines: vec!["kind: Pod".into()],
+            managed_fields_lines: vec![
+                "2026-12-02T12:00:00Z  Apply  argocd".into(),
+                "  spec.containers".into(),
+            ],
+            lines: vec!["kind: Pod".into()],
+            mode: YamlViewMode::Raw,
+            fullscreen: false,
+            scroll: 0,
+            search_active: false,
+            search_text: String::new(),
+            search_match: None,
+            loading: false,
+            error: None,
+        };
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('m')));
+        assert!(matches!(
+            app.modal,
+            Modal::YamlViewer {
+                mode: YamlViewMode::ManagedFields,
+                ref lines,
+                ..
+            } if lines.iter().any(|l| l.contains("argocd"))
+        ));
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('m')));
+        assert!(matches!(
+            app.modal,
+            Modal::YamlViewer {
+                mode: YamlViewMode::Raw,
+                ref lines,
+                ..
+            } if lines == &vec!["kind: Pod".to_string()]
+        ));
+    }
+
+    #[tokio::test]
+    async fn revision_history_opens_diffs_and_toggles_full_yaml() {
+        let mut app = test_app();
+        app.screen = Screen::Resources;
+        app.selected_contexts = vec!["ctx".into()];
+        app.active_kind = KindRef {
+            group: "apps".into(),
+            version: "v1".into(),
+            kind: "Deployment".into(),
+            plural: "deployments".into(),
+            namespaced: true,
+            verbs: vec![],
+        };
+        let mut map = HashMap::new();
+        map.insert(
+            "dep-1".into(),
+            Row {
+                uid: "dep-1".into(),
+                name: "web".into(),
+                namespace: Some("prod".into()),
+                created: None,
+                last_restart: None,
+                cells: vec!["2/2".into()],
+                health: Health::Ok,
+            },
+        );
+        app.rows_by_ctx.insert("ctx".into(), map);
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('H')));
+        assert!(matches!(
+            app.modal,
+            Modal::RevisionHistory {
+                loading: true,
+                ref name,
+                ..
+            } if name == "web"
+        ));
+
+        app.handle_event(AppEvent::RevisionsLoaded {
+            context: "ctx".into(),
+            namespace: "prod".into(),
+            kind: "Deployment".into(),
+            name: "web".into(),
+            result: Ok(vec![
+                k8s::WorkloadRevision {
+                    revision: 2,
+                    name: "web-v2".into(),
+                    created: "2026-12-02T12:00:00Z".into(),
+                    change_cause: Some("bump to 1.26".into()),
+                    images: "nginx:1.26".into(),
+                    yaml: "image: nginx:1.26\nreplicas: 2\n".into(),
+                },
+                k8s::WorkloadRevision {
+                    revision: 1,
+                    name: "web-v1".into(),
+                    created: "2026-12-01T12:00:00Z".into(),
+                    change_cause: None,
+                    images: "nginx:1.25".into(),
+                    yaml: "image: nginx:1.25\nreplicas: 2\n".into(),
+                },
+            ]),
+        });
+
+        let diff = compute_line_diff(
+            &["image: nginx:1.25".into(), "replicas: 2".into()],
+            &["image: nginx:1.26".into(), "replicas: 2".into()],
+        );
+        assert_eq!(
+            diff,
+            vec![
+                DiffLine::Removed("image: nginx:1.25".into()),
+                DiffLine::Added("image: nginx:1.26".into()),
+                DiffLine::Context("replicas: 2".into()),
+            ]
+        );
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('f')));
+        assert!(matches!(
+            app.modal,
+            Modal::RevisionHistory { show_full: true, .. }
+        ));
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        assert!(matches!(
+            app.modal,
+            Modal::RevisionHistory { selected: 1, .. }
+        ));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(matches!(app.modal, Modal::None));
     }
 }

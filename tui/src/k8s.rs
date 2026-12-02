@@ -3,7 +3,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{AsyncBufReadExt, StreamExt};
+use k8s_openapi::api::apps::v1::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
 use k8s_openapi::api::core::v1::{Namespace, Node, Pod, Service};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
 use kube::Client;
 use kube::api::{Api, DeleteParams, DynamicObject, ListParams, LogParams, Patch, PatchParams};
 use kube::runtime::{WatchStreamExt, watcher};
@@ -105,6 +107,31 @@ pub struct PodContainerInfo {
     pub ports: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct ControlledPodInfo {
+    pub name: String,
+    pub phase: String,
+    pub ready: String,
+    pub restarts: i32,
+    pub node: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkloadPodsData {
+    pub selector: String,
+    pub pods: Vec<ControlledPodInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkloadRevision {
+    pub revision: i64,
+    pub name: String,
+    pub created: String,
+    pub change_cause: Option<String>,
+    pub images: String,
+    pub yaml: String,
+}
+
 pub enum AppEvent {
     SummaryLoaded {
         context: String,
@@ -143,7 +170,7 @@ pub enum AppEvent {
         name: String,
         namespace: Option<String>,
         kind: KindRef,
-        result: std::result::Result<String, String>,
+        result: std::result::Result<(String, Vec<String>), String>,
     },
     DescribeLoaded {
         context: String,
@@ -163,6 +190,20 @@ pub enum AppEvent {
         namespace: String,
         pod: String,
         result: std::result::Result<Vec<PodContainerInfo>, String>,
+    },
+    WorkloadPodsLoaded {
+        context: String,
+        namespace: String,
+        kind: String,
+        name: String,
+        result: std::result::Result<WorkloadPodsData, String>,
+    },
+    RevisionsLoaded {
+        context: String,
+        namespace: String,
+        kind: String,
+        name: String,
+        result: std::result::Result<Vec<WorkloadRevision>, String>,
     },
     LogLine {
         generation: u64,
@@ -460,6 +501,7 @@ pub fn spawn_watch(
     context: String,
     kind: KindRef,
     namespace: Option<String>,
+    label_selector: Option<String>,
     tx: UnboundedSender<AppEvent>,
 ) -> tokio::task::AbortHandle {
     let handle = tokio::spawn(async move {
@@ -492,7 +534,7 @@ pub fn spawn_watch(
                 url: &url,
                 group: &kind.group,
                 kind: &kind.kind,
-                labels: None,
+                labels: label_selector.as_deref(),
                 fields: None,
             };
             if table::run(target, ev_tx.clone()).await == table::Outcome::Closed {
@@ -501,7 +543,11 @@ pub fn spawn_watch(
             }
         }
 
-        let mut stream = watcher(api, watcher::Config::default().page_size(500))
+        let mut cfg = watcher::Config::default().page_size(500);
+        if let Some(sel) = &label_selector {
+            cfg = cfg.labels(sel);
+        }
+        let mut stream = watcher(api, cfg)
             .default_backoff()
             .boxed();
         while let Some(ev) = stream.next().await {
@@ -550,10 +596,11 @@ pub fn spawn_yaml(
             let api = dyn_api(state.client(&context).await?, &kind, namespace.as_deref());
             let obj = api.get(&name).await?;
             let mut v = serde_json::to_value(obj)?;
+            let managed_lines = format_managed_fields(&v);
             if let Some(meta) = v.get_mut("metadata").and_then(|m| m.as_object_mut()) {
                 meta.remove("managedFields");
             }
-            Ok::<_, Error>(serde_yaml::to_string(&v)?)
+            Ok::<_, Error>((serde_yaml::to_string(&v)?, managed_lines))
         }
         .await
         .map_err(|e| e.to_string());
@@ -1466,4 +1513,512 @@ pub fn spawn_available_ports(
             result: res,
         });
     });
+}
+
+/// Converts a Kubernetes LabelSelector into a label selector query string.
+pub fn label_selector_string(sel: &LabelSelector) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(labels) = &sel.match_labels {
+        for (k, v) in labels {
+            parts.push(format!("{k}={v}"));
+        }
+    }
+    if let Some(exprs) = &sel.match_expressions {
+        for expr in exprs {
+            let vals = expr.values.as_deref().unwrap_or(&[]);
+            match expr.operator.as_str() {
+                "In" if !vals.is_empty() => {
+                    parts.push(format!("{} in ({})", expr.key, vals.join(",")));
+                }
+                "NotIn" if !vals.is_empty() => {
+                    parts.push(format!("{} notin ({})", expr.key, vals.join(",")));
+                }
+                "Exists" => parts.push(expr.key.clone()),
+                "DoesNotExist" => parts.push(format!("!{}", expr.key)),
+                _ => {}
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(","))
+    }
+}
+
+async fn resolve_workload_selector(
+    client: &Client,
+    namespace: &str,
+    kind: &str,
+    name: &str,
+) -> Result<String> {
+    let sel = match kind {
+        "Deployment" => {
+            let dep = Api::<Deployment>::namespaced(client.clone(), namespace)
+                .get(name)
+                .await?;
+            dep.spec.map(|s| s.selector)
+        }
+        "StatefulSet" => {
+            let sts = Api::<StatefulSet>::namespaced(client.clone(), namespace)
+                .get(name)
+                .await?;
+            sts.spec.map(|s| s.selector)
+        }
+        _ => return Err(Error::msg(format!("unsupported workload kind {kind}"))),
+    };
+    sel.as_ref()
+        .and_then(label_selector_string)
+        .ok_or_else(|| Error::msg(format!("{kind}/{name} has no pod selector")))
+}
+
+pub fn spawn_workload_pods(
+    state: Arc<AppState>,
+    context: String,
+    namespace: String,
+    kind: String,
+    name: String,
+    tx: UnboundedSender<AppEvent>,
+) {
+    tokio::spawn(async move {
+        let res = async {
+            let client = state.client(&context).await?;
+            let selector = resolve_workload_selector(&client, &namespace, &kind, &name).await?;
+            let pods = Api::<Pod>::namespaced(client, &namespace)
+                .list(&ListParams::default().labels(&selector))
+                .await?;
+            let mut out: Vec<ControlledPodInfo> = pods
+                .items
+                .into_iter()
+                .map(|p| {
+                    let pod_name = p.metadata.name.clone().unwrap_or_default();
+                    let phase = if p.metadata.deletion_timestamp.is_some() {
+                        "Terminating".to_string()
+                    } else {
+                        p.status
+                            .as_ref()
+                            .and_then(|s| s.phase.clone())
+                            .unwrap_or_else(|| "Unknown".to_string())
+                    };
+                    let total = p
+                        .spec
+                        .as_ref()
+                        .map(|s| s.containers.len())
+                        .unwrap_or(0);
+                    let statuses = p
+                        .status
+                        .as_ref()
+                        .and_then(|s| s.container_statuses.as_ref());
+                    let ready_count = statuses
+                        .map(|list| list.iter().filter(|c| c.ready).count())
+                        .unwrap_or(0);
+                    let restarts = statuses
+                        .map(|list| list.iter().map(|c| c.restart_count).sum())
+                        .unwrap_or(0);
+                    let node = p
+                        .spec
+                        .as_ref()
+                        .and_then(|s| s.node_name.clone())
+                        .unwrap_or_default();
+                    ControlledPodInfo {
+                        name: pod_name,
+                        phase,
+                        ready: format!("{ready_count}/{total}"),
+                        restarts,
+                        node,
+                    }
+                })
+                .collect();
+            out.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok::<_, Error>(WorkloadPodsData { selector, pods: out })
+        }
+        .await
+        .map_err(|e| e.to_string());
+
+        let _ = tx.send(AppEvent::WorkloadPodsLoaded {
+            context,
+            namespace,
+            kind,
+            name,
+            result: res,
+        });
+    });
+}
+
+fn format_fields_v1_key(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("f:") {
+        format!(".{rest}")
+    } else if let Some(rest) = raw.strip_prefix("k:") {
+        format!("[{rest}]")
+    } else if let Some(rest) = raw.strip_prefix("v:") {
+        format!("={rest}")
+    } else if let Some(rest) = raw.strip_prefix("i:") {
+        format!("[{rest}]")
+    } else {
+        raw.to_string()
+    }
+}
+
+fn flatten_fields_v1(obj: &serde_json::Map<String, Value>, prefix: &str, out: &mut Vec<String>) {
+    let mut keys: Vec<&String> = obj.keys().collect();
+    keys.sort();
+    for k in keys {
+        let val = &obj[k];
+        if k == "." {
+            if !prefix.is_empty() {
+                out.push(prefix.trim_start_matches('.').to_string());
+            }
+            continue;
+        }
+        let seg = format_fields_v1_key(k);
+        let next = if prefix.is_empty() {
+            seg
+        } else {
+            format!("{prefix}{seg}")
+        };
+        if let Some(child) = val.as_object() {
+            if child.is_empty() {
+                out.push(next.trim_start_matches('.').to_string());
+            } else {
+                flatten_fields_v1(child, &next, out);
+            }
+        } else {
+            out.push(next.trim_start_matches('.').to_string());
+        }
+    }
+}
+
+pub fn format_duration_compact(secs: i64) -> String {
+    let s = secs.max(0);
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m", s / 60)
+    } else if s < 86400 {
+        let h = s / 3600;
+        let m = (s % 3600) / 60;
+        if m == 0 {
+            format!("{h}h")
+        } else {
+            format!("{h}h{m}m")
+        }
+    } else {
+        let d = s / 86400;
+        let h = (s % 86400) / 3600;
+        if h == 0 {
+            format!("{d}d")
+        } else {
+            format!("{d}d{h}h")
+        }
+    }
+}
+
+pub fn format_time_ago(rfc3339: &str) -> Option<String> {
+    let dt = chrono::DateTime::parse_from_rfc3339(rfc3339).ok()?;
+    let secs = (chrono::Utc::now() - dt.with_timezone(&chrono::Utc)).num_seconds();
+    Some(format!("{} ago", format_duration_compact(secs)))
+}
+
+pub fn format_time_delta(newer_rfc3339: &str, older_rfc3339: &str) -> Option<String> {
+    let newer = chrono::DateTime::parse_from_rfc3339(newer_rfc3339).ok()?;
+    let older = chrono::DateTime::parse_from_rfc3339(older_rfc3339).ok()?;
+    let secs = (newer.with_timezone(&chrono::Utc) - older.with_timezone(&chrono::Utc)).num_seconds();
+    if secs < 0 {
+        return None;
+    }
+    Some(format!("+{}", format_duration_compact(secs)))
+}
+
+/// Formats `metadata.managedFields` into a reverse-chronological field-ownership timeline.
+pub fn format_managed_fields(obj: &Value) -> Vec<String> {
+    let Some(entries) = obj["metadata"]["managedFields"].as_array() else {
+        return vec!["(no managedFields present on this resource)".into()];
+    };
+    if entries.is_empty() {
+        return vec!["(no managedFields present on this resource)".into()];
+    }
+
+    let mut sorted: Vec<&Value> = entries.iter().collect();
+    sorted.sort_by(|a, b| {
+        let ta = a["time"].as_str().unwrap_or("");
+        let tb = b["time"].as_str().unwrap_or("");
+        tb.cmp(ta)
+    });
+
+    let mut lines = Vec::new();
+    for (idx, entry) in sorted.iter().enumerate() {
+        let time = entry["time"].as_str().unwrap_or("-");
+        let op = entry["operation"].as_str().unwrap_or("-");
+        let manager = entry["manager"].as_str().unwrap_or("-");
+        let sub = entry["subresource"].as_str();
+        let prev_time = sorted.get(idx + 1).and_then(|p| p["time"].as_str());
+        let time_info = match (format_time_ago(time), prev_time.and_then(|pt| format_time_delta(time, pt))) {
+            (Some(ago), Some(delta)) => format!("{time} ({ago}, {delta})"),
+            (Some(ago), None) => format!("{time} ({ago})"),
+            _ => time.to_string(),
+        };
+        let header = match sub {
+            Some(s) if !s.is_empty() => format!("{time_info}  {op:<6}  {manager}  [{s}]"),
+            _ => format!("{time_info}  {op:<6}  {manager}"),
+        };
+        lines.push(header);
+        if let Some(fv1) = entry["fieldsV1"].as_object() {
+            let mut paths = Vec::new();
+            flatten_fields_v1(fv1, "", &mut paths);
+            if paths.is_empty() {
+                lines.push("  (no field paths)".into());
+            } else {
+                for p in paths {
+                    lines.push(format!("  {p}"));
+                }
+            }
+        }
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn extract_images_from_value(v: &Value) -> String {
+    let containers = v["spec"]["template"]["spec"]["containers"]
+        .as_array()
+        .or_else(|| v["template"]["spec"]["containers"].as_array())
+        .or_else(|| v["spec"]["containers"].as_array());
+    let Some(list) = containers else {
+        return String::new();
+    };
+    list.iter()
+        .filter_map(|c| c["image"].as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub fn spawn_revisions(
+    state: Arc<AppState>,
+    context: String,
+    namespace: String,
+    kind: String,
+    name: String,
+    tx: UnboundedSender<AppEvent>,
+) {
+    tokio::spawn(async move {
+        let res = async {
+            let client = state.client(&context).await?;
+            let mut out = Vec::new();
+            match kind.as_str() {
+                "Deployment" => {
+                    let dep = Api::<Deployment>::namespaced(client.clone(), &namespace)
+                        .get(&name)
+                        .await?;
+                    let dep_uid = dep.metadata.uid.as_deref();
+                    let rss = Api::<ReplicaSet>::namespaced(client, &namespace)
+                        .list(&ListParams::default())
+                        .await?;
+                    for rs in rss.items {
+                        let owned = rs
+                            .metadata
+                            .owner_references
+                            .as_ref()
+                            .is_some_and(|refs| {
+                                refs.iter().any(|r| {
+                                    r.kind == "Deployment"
+                                        && (dep_uid.is_some_and(|u| u == r.uid) || r.name == name)
+                                })
+                            });
+                        if !owned {
+                            continue;
+                        }
+                        let anns = rs.metadata.annotations.as_ref();
+                        let rev = anns
+                            .and_then(|a| a.get("deployment.kubernetes.io/revision"))
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .unwrap_or(0);
+                        let change_cause = anns
+                            .and_then(|a| a.get("kubernetes.io/change-cause"))
+                            .cloned();
+                        let created = rs
+                            .metadata
+                            .creation_timestamp
+                            .as_ref()
+                            .map(|t| t.0.to_string())
+                            .unwrap_or_default();
+                        let template = rs.spec.and_then(|s| s.template);
+                        let images = template
+                            .as_ref()
+                            .and_then(|t| t.spec.as_ref())
+                            .map(|s| {
+                                s.containers
+                                    .iter()
+                                    .filter_map(|c| c.image.as_deref())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .unwrap_or_default();
+                        let yaml = match template {
+                            Some(t) => serde_yaml::to_string(&t).unwrap_or_default(),
+                            None => String::new(),
+                        };
+                        out.push(WorkloadRevision {
+                            revision: rev,
+                            name: rs.metadata.name.unwrap_or_default(),
+                            created,
+                            change_cause,
+                            images,
+                            yaml,
+                        });
+                    }
+                }
+                "StatefulSet" | "DaemonSet" => {
+                    let uid = if kind == "StatefulSet" {
+                        Api::<StatefulSet>::namespaced(client.clone(), &namespace)
+                            .get(&name)
+                            .await?
+                            .metadata
+                            .uid
+                    } else {
+                        Api::<DaemonSet>::namespaced(client.clone(), &namespace)
+                            .get(&name)
+                            .await?
+                            .metadata
+                            .uid
+                    };
+                    let crs = Api::<ControllerRevision>::namespaced(client, &namespace)
+                        .list(&ListParams::default())
+                        .await?;
+                    for cr in crs.items {
+                        let owned = cr
+                            .metadata
+                            .owner_references
+                            .as_ref()
+                            .is_some_and(|refs| {
+                                refs.iter().any(|r| {
+                                    r.kind == kind
+                                        && (uid.as_deref().is_some_and(|u| u == r.uid) || r.name == name)
+                                })
+                            });
+                        if !owned {
+                            continue;
+                        }
+                        let change_cause = cr
+                            .metadata
+                            .annotations
+                            .as_ref()
+                            .and_then(|a| a.get("kubernetes.io/change-cause"))
+                            .cloned();
+                        let created = cr
+                            .metadata
+                            .creation_timestamp
+                            .as_ref()
+                            .map(|t| t.0.to_string())
+                            .unwrap_or_default();
+                        let data_val = cr
+                            .data
+                            .as_ref()
+                            .map(|d| d.0.clone())
+                            .unwrap_or(Value::Null);
+                        let images = extract_images_from_value(&data_val);
+                        let yaml = serde_yaml::to_string(&data_val).unwrap_or_default();
+                        out.push(WorkloadRevision {
+                            revision: cr.revision,
+                            name: cr.metadata.name.unwrap_or_default(),
+                            created,
+                            change_cause,
+                            images,
+                            yaml,
+                        });
+                    }
+                }
+                _ => return Err(Error::msg(format!("Revision history is not supported for {kind}"))),
+            }
+            out.sort_by(|a, b| b.revision.cmp(&a.revision));
+            Ok::<_, Error>(out)
+        }
+        .await
+        .map_err(|e| e.to_string());
+
+        let _ = tx.send(AppEvent::RevisionsLoaded {
+            context,
+            namespace,
+            kind,
+            name,
+            result: res,
+        });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelectorRequirement;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn label_selector_formats_match_labels_and_expressions() {
+        let mut labels = BTreeMap::new();
+        labels.insert("app".into(), "web".into());
+        labels.insert("tier".into(), "frontend".into());
+        let sel = LabelSelector {
+            match_labels: Some(labels),
+            match_expressions: Some(vec![
+                LabelSelectorRequirement {
+                    key: "env".into(),
+                    operator: "In".into(),
+                    values: Some(vec!["prod".into(), "staging".into()]),
+                },
+                LabelSelectorRequirement {
+                    key: "canary".into(),
+                    operator: "DoesNotExist".into(),
+                    values: None,
+                },
+            ]),
+        };
+        assert_eq!(
+            label_selector_string(&sel).as_deref(),
+            Some("app=web,tier=frontend,env in (prod,staging),!canary")
+        );
+        assert_eq!(label_selector_string(&LabelSelector::default()), None);
+    }
+
+    #[test]
+    fn format_managed_fields_sorts_newest_first_and_flattens_paths() {
+        let obj = json!({
+            "metadata": {
+                "managedFields": [
+                    {
+                        "manager": "kubectl-apply",
+                        "operation": "Apply",
+                        "time": "2026-12-01T10:00:00Z",
+                        "fieldsV1": {
+                            "f:spec": {
+                                "f:replicas": {}
+                            }
+                        }
+                    },
+                    {
+                        "manager": "argocd",
+                        "operation": "Update",
+                        "time": "2026-12-02T12:00:00Z",
+                        "fieldsV1": {
+                            "f:spec": {
+                                "f:template": {
+                                    "f:spec": {
+                                        "f:containers": {
+                                            "k:{\"name\":\"web\"}": {
+                                                "f:image": {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                ]
+            }
+        });
+        let lines = format_managed_fields(&obj);
+        assert!(lines[0].contains("2026-12-02T12:00:00Z") && lines[0].contains("argocd"));
+        assert!(lines[0].contains("+1d2h"));
+        assert!(lines.iter().any(|l| l.contains("spec.template.spec.containers[{\"name\":\"web\"}].image")));
+        assert!(lines.iter().any(|l| l.contains("2026-12-01T10:00:00Z") && l.contains("kubectl-apply")));
+        assert!(lines.iter().any(|l| l.trim() == "spec.replicas"));
+    }
 }
