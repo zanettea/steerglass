@@ -8,8 +8,8 @@ use ratatui::widgets::{
 };
 
 use crate::app::{
-    App, ConfirmKind, ContainerPurpose, DiffLine, Focus, Modal, OverviewPane, PodPurpose, Screen,
-    UtilizationPane, UtilizationSort, YamlViewMode, compute_line_diff,
+    App, ConfirmKind, ContainerPurpose, DiffLine, EventsTarget, Focus, Modal, OverviewPane,
+    PodPurpose, Screen, UtilizationPane, UtilizationSort, YamlViewMode, compute_line_diff,
 };
 use crate::core::health::Severity;
 use crate::core::rows::{self, Health};
@@ -69,6 +69,16 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
                 format!(" ({} clusters)", app.contexts.len()),
                 Style::default().fg(DIM),
             ));
+            if app.filter_active || !app.filter_text.is_empty() {
+                spans.push(Span::styled("  │  /", Style::default().fg(DIM)));
+                spans.push(Span::styled(
+                    &app.filter_text,
+                    Style::default().fg(Color::Green),
+                ));
+                if app.filter_active {
+                    spans.push(Span::styled("▌", Style::default().fg(Color::Green)));
+                }
+            }
         }
         Screen::Resources => {
             if app.selected_contexts.is_empty() {
@@ -255,8 +265,10 @@ fn render_containers(f: &mut Frame, app: &App, area: Rect) {
     };
     let block = Block::default()
         .title(format!(
-            " Containers: {} / {} (↑/↓ select, l/Enter logs, s shell, d/X debug, F forward, r refresh, Esc back) ",
-            cv.context, cv.pod
+            " Containers: {} / {} (wrap:{} | ↑/↓ select, l/Enter logs, s shell, d/X debug, F forward, w wrap, r refresh, Esc back) ",
+            cv.context,
+            cv.pod,
+            if app.table_wrap { "on" } else { "off" }
         ))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(if app.focus == Focus::Main { ACCENT } else { DIM }));
@@ -281,6 +293,17 @@ fn render_containers(f: &mut Frame, app: &App, area: Rect) {
             Cell::from("IMAGE"),
         ])
         .style(Style::default().fg(DIM).add_modifier(Modifier::BOLD));
+        let widths = [
+            Constraint::Percentage(15),
+            Constraint::Length(9),
+            Constraint::Percentage(16),
+            Constraint::Length(5),
+            Constraint::Length(8),
+            Constraint::Percentage(12),
+            Constraint::Min(28),
+        ];
+        let col_widths = resolved_col_widths(&widths, area.width.saturating_sub(2));
+        let image_col_w = col_widths.last().copied().unwrap_or(28);
         let rows: Vec<TuiRow> = cv
             .containers
             .iter()
@@ -298,26 +321,26 @@ fn render_containers(f: &mut Frame, app: &App, area: Rect) {
                 } else {
                     DIM
                 };
-                TuiRow::new(vec![
-                    Cell::from(c.name.as_str()),
-                    Cell::from(c.kind.as_str()).style(Style::default().fg(DIM)),
-                    Cell::from(c.state.as_str()).style(Style::default().fg(st_color)),
-                    Cell::from(if c.ready { "true" } else { "false" }),
-                    Cell::from(c.restarts.to_string()),
-                    Cell::from(c.ports.as_str()),
-                    Cell::from(c.image.as_str()),
-                ])
+                let image_text = if app.table_wrap {
+                    c.image.clone()
+                } else {
+                    truncate_left(&c.image, image_col_w)
+                };
+                build_table_row(
+                    vec![
+                        (c.name.clone(), Style::default()),
+                        (c.kind.clone(), Style::default().fg(DIM)),
+                        (c.state.clone(), Style::default().fg(st_color)),
+                        ((if c.ready { "true" } else { "false" }).into(), Style::default()),
+                        (c.restarts.to_string(), Style::default()),
+                        (c.ports.clone(), Style::default()),
+                        (image_text, Style::default()),
+                    ],
+                    &col_widths,
+                    app.table_wrap,
+                )
             })
             .collect();
-        let widths = [
-            Constraint::Percentage(18),
-            Constraint::Length(10),
-            Constraint::Percentage(20),
-            Constraint::Length(6),
-            Constraint::Length(9),
-            Constraint::Percentage(14),
-            Constraint::Percentage(26),
-        ];
         let table = Table::new(rows, widths)
             .header(header)
             .block(block)
@@ -335,170 +358,224 @@ fn render_containers(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_overview(f: &mut Frame, app: &App, area: Rect) {
-    let top_pct = app.overview_split_pct.clamp(20, 80);
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage(top_pct),
-            Constraint::Percentage(100 - top_pct),
-        ])
-        .split(area);
+    let (clusters_area, issues_area) = if app.overview_fullscreen {
+        match app.overview_pane {
+            OverviewPane::Clusters => (Some(area), None),
+            OverviewPane::Issues => (None, Some(area)),
+        }
+    } else {
+        let top_pct = app.overview_split_pct.clamp(20, 80);
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Percentage(top_pct),
+                Constraint::Percentage(100 - top_pct),
+            ])
+            .split(area);
+        (Some(chunks[0]), Some(chunks[1]))
+    };
 
     // Top: Clusters summary table
-    let clusters_focused = app.focus == Focus::Main && app.overview_pane == OverviewPane::Clusters;
-    let block = Block::default()
-        .title(" Clusters (Enter: open, Space: multi-select, e: env, s: scan, o: pane) ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(if clusters_focused { ACCENT } else { DIM }));
+    if let Some(c_area) = clusters_area {
+        let clusters_focused = app.focus == Focus::Main && app.overview_pane == OverviewPane::Clusters;
+        let block = Block::default()
+            .title(format!(
+                " Clusters (wrap:{} | Enter: open, Space: multi-select, e: env, s: scan, o: pane, w: wrap, z: full) ",
+                if app.overview_wrap { "on" } else { "off" }
+            ))
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(if clusters_focused { ACCENT } else { DIM }));
 
-    if app.contexts.is_empty() {
-        let msg = if app.kube_errors.is_empty() {
-            "No Kubernetes contexts found in ~/.kube/config or $KUBECONFIG.".to_string()
+        if app.contexts.is_empty() {
+            let msg = if app.kube_errors.is_empty() {
+                "No Kubernetes contexts found in ~/.kube/config or $KUBECONFIG.".to_string()
+            } else {
+                format!("Kubeconfig errors:\n{}", app.kube_errors.join("\n"))
+            };
+            f.render_widget(Paragraph::new(msg).block(block).wrap(Wrap { trim: true }), c_area);
         } else {
-            format!("Kubeconfig errors:\n{}", app.kube_errors.join("\n"))
-        };
-        f.render_widget(Paragraph::new(msg).block(block).wrap(Wrap { trim: true }), chunks[0]);
-    } else {
-        let header = TuiRow::new(vec![
-            Cell::from("Context"),
-            Cell::from("Env"),
-            Cell::from("Status"),
-            Cell::from("Version"),
-            Cell::from("Nodes"),
-            Cell::from("Pods"),
-            Cell::from("Latency"),
-            Cell::from("Issues"),
-        ])
-        .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
+            let header = TuiRow::new(vec![
+                Cell::from("Context"),
+                Cell::from("Env"),
+                Cell::from("Status"),
+                Cell::from("Version"),
+                Cell::from("Nodes"),
+                Cell::from("Pods"),
+                Cell::from("Latency"),
+                Cell::from("Issues"),
+            ])
+            .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
 
-        let rows: Vec<TuiRow> = app
-            .contexts
-            .iter()
-            .map(|c| {
-                let env_cell = match app.context_env(&c.name) {
-                    Some(e) => Cell::from(e.tag()).style(Style::default().fg(e.color()).add_modifier(Modifier::BOLD)),
-                    None => Cell::from("-").style(Style::default().fg(DIM)),
-                };
-                let issue_count = app.issues_by_ctx.get(&c.name).map(|v| v.len()).unwrap_or(0);
-                let issue_cell = if issue_count > 0 {
-                    Cell::from(issue_count.to_string()).style(Style::default().fg(Color::Yellow))
-                } else {
-                    Cell::from("0").style(Style::default().fg(Color::Green))
-                };
+            let widths = [
+                Constraint::Percentage(24),
+                Constraint::Length(7),
+                Constraint::Length(13),
+                Constraint::Length(12),
+                Constraint::Length(8),
+                Constraint::Length(7),
+                Constraint::Min(10),
+                Constraint::Length(8),
+            ];
+            let col_widths = resolved_col_widths(&widths, c_area.width.saturating_sub(2));
+            let contexts = app.overview_contexts();
+            let rows: Vec<TuiRow> = contexts
+                .iter()
+                .map(|c| {
+                    let selected = app.selected_contexts.contains(&c.name);
+                    let mark = if selected { "[✓] " } else { "[ ] " };
+                    let ctx_label = format!("{mark}{}", c.name);
+                    let (env_text, env_style) = match app.context_env(&c.name) {
+                        Some(e) => (e.tag().to_string(), Style::default().fg(e.color()).add_modifier(Modifier::BOLD)),
+                        None => ("-".to_string(), Style::default().fg(DIM)),
+                    };
+                    let issue_count = app.issues_by_ctx.get(&c.name).map(|v| v.len()).unwrap_or(0);
+                    let (issue_text, issue_style) = if issue_count > 0 {
+                        (issue_count.to_string(), Style::default().fg(Color::Yellow))
+                    } else {
+                        ("0".to_string(), Style::default().fg(Color::Green))
+                    };
 
-                match app.summaries.get(&c.name) {
-                    Some(Ok(s)) => TuiRow::new(vec![
-                        Cell::from(c.name.as_str()),
-                        env_cell,
-                        Cell::from("Connected").style(Style::default().fg(Color::Green)),
-                        Cell::from(s.version.as_str()),
-                        Cell::from(format!("{}/{}", s.nodes_ready, s.nodes)),
-                        Cell::from(s.pods.map(|p| p.to_string()).unwrap_or_else(|| "-".into())),
-                        Cell::from(format!("{} ms", s.latency_ms)),
-                        issue_cell,
-                    ]),
-                    Some(Err(e)) => TuiRow::new(vec![
-                        Cell::from(c.name.as_str()),
-                        env_cell,
-                        Cell::from("Error").style(Style::default().fg(Color::Red)),
-                        Cell::from("-"),
-                        Cell::from("-"),
-                        Cell::from("-"),
-                        Cell::from(truncate(e, 24)).style(Style::default().fg(Color::Red)),
-                        issue_cell,
-                    ]),
-                    None => TuiRow::new(vec![
-                        Cell::from(c.name.as_str()),
-                        env_cell,
-                        Cell::from("Connecting...").style(Style::default().fg(DIM)),
-                        Cell::from("-"),
-                        Cell::from("-"),
-                        Cell::from("-"),
-                        Cell::from("-"),
-                        issue_cell,
-                    ]),
-                }
-            })
-            .collect();
+                    let cells = match app.summaries.get(&c.name) {
+                        Some(Ok(s)) => vec![
+                            (ctx_label, Style::default()),
+                            (env_text, env_style),
+                            ("Connected".into(), Style::default().fg(Color::Green)),
+                            (s.version.clone(), Style::default()),
+                            (format!("{}/{}", s.nodes_ready, s.nodes), Style::default()),
+                            (s.pods.map(|p| p.to_string()).unwrap_or_else(|| "-".into()), Style::default()),
+                            (format!("{} ms", s.latency_ms), Style::default()),
+                            (issue_text, issue_style),
+                        ],
+                        Some(Err(e)) => vec![
+                            (ctx_label, Style::default()),
+                            (env_text, env_style),
+                            ("Error".into(), Style::default().fg(Color::Red)),
+                            ("-".into(), Style::default()),
+                            ("-".into(), Style::default()),
+                            ("-".into(), Style::default()),
+                            (if app.overview_wrap { e.clone() } else { truncate(e, 24) }, Style::default().fg(Color::Red)),
+                            (issue_text, issue_style),
+                        ],
+                        None => vec![
+                            (ctx_label, Style::default()),
+                            (env_text, env_style),
+                            ("Connecting...".into(), Style::default().fg(DIM)),
+                            ("-".into(), Style::default()),
+                            ("-".into(), Style::default()),
+                            ("-".into(), Style::default()),
+                            ("-".into(), Style::default()),
+                            (issue_text, issue_style),
+                        ],
+                    };
+                    build_table_row(cells, &col_widths, app.overview_wrap)
+                })
+                .collect();
 
-        let widths = [
-            Constraint::Percentage(24),
-            Constraint::Length(7),
-            Constraint::Length(13),
-            Constraint::Length(12),
-            Constraint::Length(8),
-            Constraint::Length(7),
-            Constraint::Min(10),
-            Constraint::Length(8),
-        ];
-
-        let mut table_state = TableState::default();
-        table_state.select(Some(app.overview_cluster_cursor));
-        let table = Table::new(rows, widths)
-            .header(header)
-            .block(block)
-            .row_highlight_style(Style::default().bg(Color::Rgb(30, 41, 59)).add_modifier(Modifier::BOLD));
-        f.render_stateful_widget(table, chunks[0], &mut table_state);
+            let mut table_state = TableState::default();
+            if !contexts.is_empty() {
+                table_state.select(Some(app.overview_cluster_cursor.min(contexts.len() - 1)));
+            }
+            let table = Table::new(rows, widths)
+                .header(header)
+                .block(block)
+                .row_highlight_style(Style::default().bg(Color::Rgb(30, 41, 59)).add_modifier(Modifier::BOLD));
+            f.render_stateful_widget(table, c_area, &mut table_state);
+        }
     }
 
     // Bottom: Needs attention issues
-    let issues_focused = app.focus == Focus::Main && app.overview_pane == OverviewPane::Issues;
-    let issues = app.all_issues();
-    let issues_block = Block::default()
-        .title(format!(" Needs Attention ({}) ", issues.len()))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(if issues_focused { ACCENT } else { DIM }));
+    if let Some(i_area) = issues_area {
+        let issues_focused = app.focus == Focus::Main && app.overview_pane == OverviewPane::Issues;
+        let issues = app.filtered_issues();
+        let issues_block = Block::default()
+            .title(format!(
+                " Needs Attention ({}) (wrap:{} | o:pane w:wrap z:full Enter:open) ",
+                issues.len(),
+                if app.overview_wrap { "on" } else { "off" }
+            ))
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(if issues_focused { ACCENT } else { DIM }));
 
-    if issues.is_empty() {
-        let p = Paragraph::new("No active cluster issues detected.")
-            .style(Style::default().fg(Color::Green))
-            .block(issues_block);
-        f.render_widget(p, chunks[1]);
-    } else {
-        let header = TuiRow::new(vec![
-            Cell::from("Sev"),
-            Cell::from("Cluster"),
-            Cell::from("Kind"),
-            Cell::from("Namespace"),
-            Cell::from("Name"),
-            Cell::from("Reason"),
-        ])
-        .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
+        if issues.is_empty() {
+            let msg = if app.filter_text.trim().is_empty() {
+                "No active cluster issues detected."
+            } else {
+                "No matching cluster issues."
+            };
+            let p = Paragraph::new(msg)
+                .style(Style::default().fg(if app.filter_text.trim().is_empty() { Color::Green } else { DIM }))
+                .block(issues_block);
+            f.render_widget(p, i_area);
+        } else {
+            let header = TuiRow::new(vec![
+                Cell::from("Sev"),
+                Cell::from("Cluster"),
+                Cell::from("Kind"),
+                Cell::from("Namespace"),
+                Cell::from("Name"),
+                Cell::from("Since"),
+                Cell::from("Reason"),
+            ])
+            .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
 
-        let rows: Vec<TuiRow> = issues
-            .iter()
-            .map(|ci| {
-                let (sev_str, sev_col) = match ci.issue.severity {
-                    Severity::Error => ("ERR", Color::Red),
-                    Severity::Warn => ("WARN", Color::Yellow),
-                };
-                TuiRow::new(vec![
-                    Cell::from(sev_str).style(Style::default().fg(sev_col).add_modifier(Modifier::BOLD)),
-                    Cell::from(ci.context.as_str()),
-                    Cell::from(ci.issue.kind.as_str()),
-                    Cell::from(ci.issue.namespace.as_deref().unwrap_or("-")),
-                    Cell::from(ci.issue.name.as_str()),
-                    Cell::from(ci.issue.reason.as_str()),
-                ])
-            })
-            .collect();
+            let inner_w = i_area.width.saturating_sub(2) as usize;
+            let fixed_cols = 5 + 13 + 15 + 9 + (inner_w * 36 / 100) + 6;
+            let reason_w = inner_w.saturating_sub(fixed_cols).max(18);
 
-        let widths = [
-            Constraint::Length(5),
-            Constraint::Percentage(18),
-            Constraint::Length(14),
-            Constraint::Length(16),
-            Constraint::Percentage(22),
-            Constraint::Min(20),
-        ];
+            let rows: Vec<TuiRow> = issues
+                .iter()
+                .map(|ci| {
+                    let (sev_str, sev_col) = match ci.issue.severity {
+                        Severity::Error => ("ERR", Color::Red),
+                        Severity::Warn => ("WARN", Color::Yellow),
+                    };
+                    let since = ci
+                        .issue
+                        .since
+                        .as_deref()
+                        .map(|s| {
+                            let age = format_age(s);
+                            if age == "-" { age } else { format!("{age} ago") }
+                        })
+                        .unwrap_or_else(|| "-".into());
+                    let (reason_cell, row_h) = if app.overview_wrap {
+                        let wrapped = wrap_text_lines(&ci.issue.reason, reason_w);
+                        let h = wrapped.len().max(1) as u16;
+                        (Cell::from(wrapped.join("\n")), h)
+                    } else {
+                        (Cell::from(ci.issue.reason.as_str()), 1)
+                    };
+                    TuiRow::new(vec![
+                        Cell::from(sev_str).style(Style::default().fg(sev_col).add_modifier(Modifier::BOLD)),
+                        Cell::from(ci.context.as_str()),
+                        Cell::from(ci.issue.kind.as_str()),
+                        Cell::from(ci.issue.namespace.as_deref().unwrap_or("-")),
+                        Cell::from(ci.issue.name.as_str()),
+                        Cell::from(since).style(Style::default().fg(DIM)),
+                        reason_cell,
+                    ])
+                    .height(row_h)
+                })
+                .collect();
 
-        let mut table_state = TableState::default();
-        table_state.select(Some(app.overview_issue_cursor.min(issues.len().saturating_sub(1))));
-        let table = Table::new(rows, widths)
-            .header(header)
-            .block(issues_block)
-            .row_highlight_style(Style::default().bg(Color::Rgb(30, 41, 59)).add_modifier(Modifier::BOLD));
-        f.render_stateful_widget(table, chunks[1], &mut table_state);
+            let widths = [
+                Constraint::Length(5),
+                Constraint::Percentage(16),
+                Constraint::Length(13),
+                Constraint::Length(15),
+                Constraint::Percentage(20),
+                Constraint::Length(9),
+                Constraint::Min(18),
+            ];
+
+            let mut table_state = TableState::default();
+            table_state.select(Some(app.overview_issue_cursor.min(issues.len().saturating_sub(1))));
+            let table = Table::new(rows, widths)
+                .header(header)
+                .block(issues_block)
+                .row_highlight_style(Style::default().bg(Color::Rgb(30, 41, 59)).add_modifier(Modifier::BOLD));
+            f.render_stateful_widget(table, i_area, &mut table_state);
+        }
     }
 }
 
@@ -514,9 +591,10 @@ fn render_resources(f: &mut Frame, app: &App, area: Rect) {
     let sync_tag = if syncing { " [syncing...]" } else { "" };
 
     let title = format!(
-        " {} ({}){} ",
+        " {} ({}) (wrap:{}){} ",
         app.active_kind.plural,
         filtered.len(),
+        if app.table_wrap { "on" } else { "off" },
         sync_tag
     );
 
@@ -569,6 +647,7 @@ fn render_resources(f: &mut Frame, app: &App, area: Rect) {
     let header_row = TuiRow::new(headers)
         .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
 
+    let col_widths = resolved_col_widths(&widths, area.width.saturating_sub(2));
     let rows: Vec<TuiRow> = filtered
         .iter()
         .map(|tr| {
@@ -583,11 +662,11 @@ fn render_resources(f: &mut Frame, app: &App, area: Rect) {
                 let env_col = app.context_env(&tr.context)
                     .map(|e| e.color())
                     .unwrap_or(Color::White);
-                cells.push(Cell::from(tr.context.as_str()).style(Style::default().fg(env_col)));
+                cells.push((tr.context.clone(), Style::default().fg(env_col)));
             }
-            cells.push(Cell::from(tr.row.name.as_str()).style(Style::default().fg(health_color)));
+            cells.push((tr.row.name.clone(), Style::default().fg(health_color)));
             if app.active_kind.namespaced {
-                cells.push(Cell::from(tr.row.namespace.as_deref().unwrap_or("")));
+                cells.push((tr.row.namespace.clone().unwrap_or_default(), Style::default()));
             }
             for (idx, val) in tr.row.cells.iter().enumerate() {
                 let mut text = val.clone();
@@ -601,7 +680,7 @@ fn render_resources(f: &mut Frame, app: &App, area: Rect) {
                 } else {
                     Style::default()
                 };
-                cells.push(Cell::from(text).style(style));
+                cells.push((text, style));
             }
             let age = tr
                 .row
@@ -609,8 +688,8 @@ fn render_resources(f: &mut Frame, app: &App, area: Rect) {
                 .as_deref()
                 .map(format_age)
                 .unwrap_or_else(|| "-".into());
-            cells.push(Cell::from(age).style(Style::default().fg(DIM)));
-            TuiRow::new(cells)
+            cells.push((age, Style::default().fg(DIM)));
+            build_table_row(cells, &col_widths, app.table_wrap)
         })
         .collect();
 
@@ -648,7 +727,7 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
     }
 
     let keys = match app.screen {
-        Screen::Overview => "0 Overview  1-9 Cluster  J/K Move  e Env  u Usage  Tab Sidebar  o Pane  Enter Open  Space Multi  s Scan  : Palette  ? Help  q Quit",
+        Screen::Overview => "0 Overview  1-9 Cluster  / Filter  w Wrap  z Full  J/K Move  e Env  u Usage  Tab Sidebar  o Pane  Enter Open  Space Multi  s Scan  : Palette  ? Help  q Quit",
         Screen::Resources => {
             if matches!(
                 app.active_kind.kind.as_str(),
@@ -661,8 +740,8 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
                 ":/Ctrl+K Palette  / Filter  u Usage  A Age-sort  n Namespace  [/] Kind  Enter/y YAML  d Describe  D/Del Delete  ? Help  q Quit"
             }
         }
-        Screen::Utilization => "/ Filter  o Switch Pane  c Sort CPU  m Sort Memory  r Refresh  j/k Scroll  Enter Open Pod  0/Esc Overview  ? Help  q Quit",
-        Screen::Containers => "j/k Select  l/Enter Logs  s Shell  d/X Debug  F Forward  r Refresh  Esc Back  ? Help  q Quit",
+        Screen::Utilization => "/ Filter  o Switch Pane  c Sort CPU  m Sort Memory  w Wrap  r Refresh  j/k Scroll  Enter Open Pod  0/Esc Overview  ? Help  q Quit",
+        Screen::Containers => "j/k Select  l/Enter Logs  s Shell  d/X Debug  F Forward  w Wrap  r Refresh  Esc Back  ? Help  q Quit",
     };
 
     let p = Paragraph::new(Line::from(Span::styled(keys, Style::default().fg(DIM))))
@@ -673,60 +752,103 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
 fn render_modal(f: &mut Frame, app: &App) {
     match &app.modal {
         Modal::None => {}
-        Modal::Help { scroll } => {
+        Modal::Help {
+            scroll,
+            filter_active,
+            filter_text,
+        } => {
             let area = centered_rect(76, 85, f.area());
             f.render_widget(Clear, area);
-            let lines = vec![
-                Line::from(Span::styled("Steerglass TUI Shortcuts", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))),
-                Line::from(""),
-                Line::from("  0            Go to Multi-Cluster Overview"),
-                Line::from("  1..9         Jump to Cluster N"),
-                Line::from("  J / K / S-↑↓ Move cluster down / up (Sidebar or Overview, saved)"),
-                Line::from("  e            Change cluster environment classification (Sidebar or Overview)"),
-                Line::from("  Tab / h / l  Switch focus between Sidebar and Main"),
-                Line::from("  b            Toggle Sidebar"),
-                Line::from("  u            Resource utilization view (Node & Pod CPU/Memory)"),
-                Line::from("  Space / m    Toggle cluster in Multi-Cluster view"),
-                Line::from("  : / Ctrl+K   Command Palette (kinds, clusters, actions)"),
-                Line::from("  [ / ]        Previous / Next built-in resource kind"),
-                Line::from("  n            Pick Namespace"),
-                Line::from("  /            Filter table (supports status:bad, status:error, status:warn)"),
-                Line::from("  A (Shift+A)  Sort by Age (newest first / oldest first / name)"),
-                Line::from("  j / k / ↑ /↓ Navigate rows (g/G top/bottom, PgUp/PgDn)"),
-                Line::from("  Enter        Containers (Pod) / Controlled Pods (Deploy, Sts, Ds, Job, CronJob) / YAML (others)"),
-                Line::from("  y            View YAML (/ or Ctrl+F: search, n/N: next/prev, m: managedFields, x/i: decode/interpret, c: copy, z: full)"),
-                Line::from("  H (Shift+H)  Revision history & diff (Deployment, StatefulSet, DaemonSet)"),
-                Line::from("  d            Describe selected resource (kubectl describe)"),
-                Line::from("  x / i        Decode Secret data / Interpret certs, JSON, JWT"),
-                Line::from("  c (in YAML)  Copy displayed YAML/decoded/interpreted content"),
-                Line::from("  z (in YAML/Logs) Toggle borderless fullscreen view for clean selection"),
-                Line::from("  E            Edit YAML in $EDITOR and apply"),
-                Line::from("  l            Pod/Workload Logs (/: filter, s/Ctrl+F: search, n/N: next/prev, f: follow, t: ts, w: wrap, c: container)"),
-                Line::from("  c / C        Containers view (Pod, Deployment, StatefulSet -> l: logs, s: shell, d/X: debug)"),
-                Line::from("  s            Shell (kubectl exec -it on Pod, Deployment, StatefulSet) / Overview: full scan"),
-                Line::from("  X (Shift+X)  Debug container (kubectl debug on Pod, Node, Deployment, StatefulSet)"),
-                Line::from("  F (Shift+F)  Port-forward (Pod, Service, Deployment, StatefulSet)"),
-                Line::from("  p / →        Navigate to controlled Pods (Deploy, Sts, Ds, Job; → for CronJob)"),
-                Line::from("  r            Rollout Restart (Deployment/StatefulSet/DaemonSet)"),
-                Line::from("  S            Scale replicas (Deployment/StatefulSet/ReplicaSet)"),
-                Line::from("  c / p        Node Cordon/Uncordon  |  CronJob Suspend/Resume"),
-                Line::from("  D / Del      Delete resource (PROD requires typing name)"),
-                Line::from("  R / F5       Reload kubeconfig & refresh credentials"),
-                Line::from("  Ctrl+Z       Suspend TUI (fg to resume)"),
-                Line::from("  q / Ctrl+C   Quit"),
+            let entries = [
+                "  0            Go to Multi-Cluster Overview",
+                "  1..9         Jump to Cluster N",
+                "  J / K / S-↑↓ Move cluster down / up (Sidebar or Overview, saved)",
+                "  e (Overview) Change cluster environment classification",
+                "  Tab / h / l  Switch focus between Sidebar and Main",
+                "  b            Toggle Sidebar",
+                "  u            Resource utilization view (Node & Pod CPU/Memory, 10s auto-refresh)",
+                "  Space / m    Toggle cluster in Multi-Cluster view",
+                "  : / Ctrl+K   Command Palette (kinds, clusters, :events, :resize, :trigger, actions)",
+                "  [ / ]        Previous / Next built-in resource kind",
+                "  n            Pick Namespace",
+                "  /            Filter table (supports status:bad, status:error, status:warn)",
+                "  w            Toggle word wrap in tables (Overview, Resources, Containers, Utilization)",
+                "  A (Shift+A)  Sort by Age (newest first / oldest first / name)",
+                "  j / k / ↑ /↓ Navigate rows (g/G top/bottom, PgUp/PgDn)",
+                "  Enter        Containers (Pod) / Controlled Pods (Deploy, Sts, Ds, Job, CronJob) / YAML (others)",
+                "  y            View YAML (/ or Ctrl+F: search, n/N: next/prev, m: managedFields, x/i: decode/interpret, c: copy, z: full)",
+                "  H (Shift+H)  Revision history & diff (Deployment, StatefulSet, DaemonSet)",
+                "  d            Describe selected resource (/ or Ctrl+F: search, n/N: next/prev, c: copy, z: full)",
+                "  e            Resource Events (/: filter, s/Ctrl+F: search, w: wrap, c: copy, z: full; :events for Cluster Events)",
+                "  x / i        Decode Secret data / Interpret certs, JSON, JWT",
+                "  c (in YAML)  Copy displayed YAML/decoded/interpreted content",
+                "  z (in YAML/Logs/Describe/Events) Toggle borderless fullscreen view for clean selection",
+                "  E            Edit YAML in $EDITOR (diff-patched on save; Pod resources use /resize)",
+                "  l            Pod/Workload Logs (/: filter, s/Ctrl+F: search, n/N: next/prev, f: follow, t: ts, w: wrap, c: container)",
+                "  c / C        Containers view (Pod, Deployment, StatefulSet -> l: logs, s: shell, e: resize, d/X: debug)",
+                "  s            Shell (kubectl exec -it on Pod, Deployment, StatefulSet) / Overview: full scan",
+                "  X (Shift+X)  Debug container (kubectl debug on Pod, Node, Deployment, StatefulSet)",
+                "  F (Shift+F)  Port-forward (Pod, Service, Deployment, StatefulSet)",
+                "  p / →        Navigate to controlled Pods (Deploy, Sts, Ds, Job; → for CronJob)",
+                "  r            Rollout Restart (Deploy/Sts/Ds/Rollout/…)  |  Resize Pod resources (Pod)",
+                "  t            Trigger CronJob manually (create Job from jobTemplate)",
+                "  S            Scale replicas (Deployment/StatefulSet/ReplicaSet)",
+                "  c / p        Node Cordon/Uncordon  |  CronJob Suspend/Resume",
+                "  D / Del      Delete resource (PROD requires typing name)",
+                "  R / F5       Reload kubeconfig & refresh credentials",
+                "  Ctrl+Z       Suspend TUI (fg to resume)",
+                "  q / Ctrl+C   Quit",
             ];
-            let inner_h = area.height.saturating_sub(2) as usize;
-            let max_scroll = lines.len().saturating_sub(inner_h);
-            let offset = (*scroll).min(max_scroll);
-            let p = Paragraph::new(lines)
-                .scroll((offset as u16, 0))
-                .block(
-                    Block::default()
-                        .title(" Help (↑/↓/j/k scroll, Esc to close) ")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(ACCENT)),
-                );
-            f.render_widget(p, area);
+            let fq = filter_text.trim().to_lowercase();
+            let lines: Vec<Line> = if fq.is_empty() {
+                let mut out = vec![
+                    Line::from(Span::styled("Steerglass TUI Shortcuts", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))),
+                    Line::from(""),
+                ];
+                out.extend(entries.iter().map(|s| Line::from(*s)));
+                out
+            } else {
+                entries
+                    .iter()
+                    .filter(|s| s.to_lowercase().contains(&fq))
+                    .map(|s| highlight_log_match(s, &fq, Color::Cyan))
+                    .collect()
+            };
+            let block = Block::default()
+                .title(" Help (/ search, ↑/↓/j/k scroll, Esc to close) ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(ACCENT));
+            let show_filter = *filter_active || !filter_text.is_empty();
+            if show_filter {
+                let inner = block.inner(area);
+                f.render_widget(block, area);
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Length(1), Constraint::Min(1)])
+                    .split(inner);
+                let mut spans = vec![
+                    Span::styled(" Search: ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                    Span::styled(filter_text.clone(), Style::default().fg(Color::Yellow)),
+                ];
+                if *filter_active {
+                    spans.push(Span::styled("▌", Style::default().fg(Color::Yellow)));
+                }
+                spans.push(Span::styled(
+                    format!("  ({} matches)", lines.len()),
+                    Style::default().fg(DIM),
+                ));
+                f.render_widget(Paragraph::new(Line::from(spans)), chunks[0]);
+                let inner_h = chunks[1].height as usize;
+                let max_scroll = lines.len().saturating_sub(inner_h);
+                let offset = (*scroll).min(max_scroll);
+                f.render_widget(Paragraph::new(lines).scroll((offset as u16, 0)), chunks[1]);
+            } else {
+                let inner_h = area.height.saturating_sub(2) as usize;
+                let max_scroll = lines.len().saturating_sub(inner_h);
+                let offset = (*scroll).min(max_scroll);
+                let p = Paragraph::new(lines).scroll((offset as u16, 0)).block(block);
+                f.render_widget(p, area);
+            }
         }
         Modal::CommandPalette { query, selected } => {
             let area = centered_rect(60, 60, f.area());
@@ -808,6 +930,7 @@ fn render_modal(f: &mut Frame, app: &App) {
             name,
             lines,
             fullscreen,
+            wrap,
             scroll,
             search_active,
             search_text,
@@ -817,8 +940,9 @@ fn render_modal(f: &mut Frame, app: &App) {
             ..
         } => {
             let title = format!(
-                " Describe: {context} / {} / {name} (/ search, n/N, j/k scroll, c copy, z full, Esc close) ",
-                kind.kind
+                " Describe: {context} / {} / {name} (wrap:{} | / search, n/N, j/k scroll, w wrap, c copy, z full, Esc close) ",
+                kind.kind,
+                if *wrap { "on" } else { "off" },
             );
             let sq = search_text.trim().to_lowercase();
             let render_describe_lines = |height: usize| -> Vec<Line<'_>> {
@@ -881,7 +1005,11 @@ fn render_modal(f: &mut Frame, app: &App) {
                     );
                 } else {
                     let inner_h = body_area.height as usize;
-                    f.render_widget(Paragraph::new(render_describe_lines(inner_h)), body_area);
+                    let mut p = Paragraph::new(render_describe_lines(inner_h));
+                    if *wrap {
+                        p = p.wrap(Wrap { trim: false });
+                    }
+                    f.render_widget(p, body_area);
                 }
             } else {
                 let area = centered_rect(88, 86, f.area());
@@ -913,10 +1041,185 @@ fn render_modal(f: &mut Frame, app: &App) {
                         chunks[0],
                     );
                     let inner_h = chunks[1].height as usize;
-                    f.render_widget(Paragraph::new(render_describe_lines(inner_h)), chunks[1]);
+                    let mut p = Paragraph::new(render_describe_lines(inner_h));
+                    if *wrap {
+                        p = p.wrap(Wrap { trim: false });
+                    }
+                    f.render_widget(p, chunks[1]);
                 } else {
                     let inner_h = area.height.saturating_sub(2) as usize;
-                    f.render_widget(Paragraph::new(render_describe_lines(inner_h)).block(block), area);
+                    let mut p = Paragraph::new(render_describe_lines(inner_h)).block(block);
+                    if *wrap {
+                        p = p.wrap(Wrap { trim: false });
+                    }
+                    f.render_widget(p, area);
+                }
+            }
+        }
+        Modal::EventsViewer {
+            target,
+            lines,
+            fullscreen,
+            wrap,
+            scroll,
+            filter_active,
+            filter_text,
+            search_active,
+            search_text,
+            search_match,
+            loading,
+            error,
+            ..
+        } => {
+            let scope = match target {
+                EventsTarget::Resource { context, kind, name, .. } => {
+                    format!("Events: {context} / {} / {name}", kind.kind)
+                }
+                EventsTarget::Cluster { contexts, namespace } => {
+                    let ctx_label = if contexts.len() == 1 {
+                        contexts[0].clone()
+                    } else {
+                        format!("{} clusters", contexts.len())
+                    };
+                    let ns_label = namespace.as_deref().unwrap_or("All Namespaces");
+                    format!("Cluster Events: {ctx_label} / {ns_label}")
+                }
+            };
+            let title = format!(
+                " {scope} (wrap:{} | /:filter s:search n/N r:refresh w:wrap c:copy z:full Esc:close) ",
+                if *wrap { "on" } else { "off" },
+            );
+            let fq = filter_text.trim().to_lowercase();
+            let sq = search_text.trim().to_lowercase();
+            let filtered: Vec<(usize, &String)> = lines
+                .iter()
+                .filter(|l| fq.is_empty() || l.to_lowercase().contains(&fq))
+                .enumerate()
+                .collect();
+            let render_event_lines = |height: usize| -> Vec<Line<'_>> {
+                filtered
+                    .iter()
+                    .skip(*scroll)
+                    .take(height)
+                    .map(|(idx, l)| {
+                        if !sq.is_empty() {
+                            let bg = if *search_match == Some(*idx) {
+                                Color::LightCyan
+                            } else {
+                                Color::Cyan
+                            };
+                            highlight_log_match(l, &sq, bg)
+                        } else if l.contains("  Warning  ") {
+                            Line::from(Span::styled(l.as_str(), Style::default().fg(Color::Yellow)))
+                        } else {
+                            Line::from(l.as_str())
+                        }
+                    })
+                    .collect()
+            };
+            let show_bar = *filter_active || !filter_text.is_empty() || *search_active || !search_text.is_empty();
+            let build_bar = || -> Line<'static> {
+                let mut spans = Vec::new();
+                if *filter_active || !filter_text.is_empty() {
+                    spans.push(Span::styled(" Filter: ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)));
+                    spans.push(Span::styled(filter_text.clone(), Style::default().fg(Color::Yellow)));
+                    if *filter_active {
+                        spans.push(Span::styled("▌", Style::default().fg(Color::Yellow)));
+                    }
+                    spans.push(Span::styled(
+                        format!("  ({}/{})", filtered.len(), lines.len()),
+                        Style::default().fg(DIM),
+                    ));
+                }
+                if *search_active || !search_text.is_empty() {
+                    if !spans.is_empty() {
+                        spans.push(Span::raw("   "));
+                    }
+                    spans.extend(build_viewer_search_line(search_text, *search_active, *search_match).spans);
+                }
+                Line::from(spans)
+            };
+            if *fullscreen {
+                let area = f.area();
+                f.render_widget(Clear, area);
+                let constraints = if show_bar {
+                    vec![Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)]
+                } else {
+                    vec![Constraint::Length(1), Constraint::Min(1)]
+                };
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints(constraints)
+                    .split(area);
+                f.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        title,
+                        Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD),
+                    ))),
+                    chunks[0],
+                );
+                let body_area = if show_bar {
+                    f.render_widget(Paragraph::new(build_bar()), chunks[1]);
+                    chunks[2]
+                } else {
+                    chunks[1]
+                };
+                if *loading {
+                    f.render_widget(Paragraph::new("Loading events..."), body_area);
+                } else if let Some(err) = error {
+                    f.render_widget(
+                        Paragraph::new(err.as_str())
+                            .style(Style::default().fg(Color::Red))
+                            .wrap(Wrap { trim: false }),
+                        body_area,
+                    );
+                } else {
+                    let inner_h = body_area.height as usize;
+                    let mut p = Paragraph::new(render_event_lines(inner_h));
+                    if *wrap {
+                        p = p.wrap(Wrap { trim: false });
+                    }
+                    f.render_widget(p, body_area);
+                }
+            } else {
+                let area = centered_rect(88, 86, f.area());
+                f.render_widget(Clear, area);
+                let block = Block::default()
+                    .title(title)
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(ACCENT));
+
+                if *loading {
+                    f.render_widget(Paragraph::new("Loading events...").block(block), area);
+                } else if let Some(err) = error {
+                    f.render_widget(
+                        Paragraph::new(err.as_str())
+                            .style(Style::default().fg(Color::Red))
+                            .block(block)
+                            .wrap(Wrap { trim: false }),
+                        area,
+                    );
+                } else if show_bar {
+                    let inner = block.inner(area);
+                    f.render_widget(block, area);
+                    let chunks = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([Constraint::Length(1), Constraint::Min(1)])
+                        .split(inner);
+                    f.render_widget(Paragraph::new(build_bar()), chunks[0]);
+                    let inner_h = chunks[1].height as usize;
+                    let mut p = Paragraph::new(render_event_lines(inner_h));
+                    if *wrap {
+                        p = p.wrap(Wrap { trim: false });
+                    }
+                    f.render_widget(p, chunks[1]);
+                } else {
+                    let inner_h = area.height.saturating_sub(2) as usize;
+                    let mut p = Paragraph::new(render_event_lines(inner_h)).block(block);
+                    if *wrap {
+                        p = p.wrap(Wrap { trim: false });
+                    }
+                    f.render_widget(p, area);
                 }
             }
         }
@@ -1296,6 +1599,20 @@ fn render_modal(f: &mut Frame, app: &App) {
                         ACCENT,
                     )
                 }
+                ConfirmKind::TriggerCronJob {
+                    context,
+                    namespace,
+                    name,
+                } => (
+                    " Confirm Trigger CronJob ",
+                    vec![
+                        Line::from(format!("Trigger CronJob '{namespace}/{name}' in '{context}'?")),
+                        Line::from(Span::styled("Creates a manual Job from its jobTemplate.", Style::default().fg(DIM))),
+                        Line::from(""),
+                        Line::from("Press 'y' or Enter to confirm, Esc to cancel."),
+                    ],
+                    ACCENT,
+                ),
             };
             let p = Paragraph::new(body)
                 .block(Block::default().title(title).borders(Borders::ALL).border_style(Style::default().fg(border)))
@@ -1959,8 +2276,9 @@ fn render_utilization(f: &mut Frame, app: &App, area: Rect) {
     let nodes = app.utilization_nodes();
     let nodes_block = Block::default()
         .title(format!(
-            " Nodes Utilization ({}){status_note} ",
-            nodes.len()
+            " Nodes Utilization ({}) (wrap:{}){status_note} ",
+            nodes.len(),
+            if app.table_wrap { "on" } else { "off" }
         ))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(if nodes_focused { ACCENT } else { DIM }));
@@ -1990,43 +2308,6 @@ fn render_utilization(f: &mut Frame, app: &App, area: Rect) {
         ]);
         let header = TuiRow::new(hdr).style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
 
-        let rows: Vec<TuiRow> = nodes
-            .iter()
-            .map(|(ctx, n)| {
-                let cpu_cell = match n.cpu_used {
-                    Some(u) => {
-                        let (bar, col) = usage_bar(u, n.cpu_alloc, 8);
-                        Cell::from(format!("{bar} {}/{}", format_cpu(u), format_cpu(n.cpu_alloc)))
-                            .style(Style::default().fg(col))
-                    }
-                    None => Cell::from(format!("- / {}", format_cpu(n.cpu_alloc)))
-                        .style(Style::default().fg(DIM)),
-                };
-                let mem_cell = match n.mem_used {
-                    Some(u) => {
-                        let (bar, col) = usage_bar(u, n.mem_alloc, 8);
-                        Cell::from(format!("{bar} {}/{}", format_bytes(u), format_bytes(n.mem_alloc)))
-                            .style(Style::default().fg(col))
-                    }
-                    None => Cell::from(format!("- / {}", format_bytes(n.mem_alloc)))
-                        .style(Style::default().fg(DIM)),
-                };
-                let mut cells = Vec::new();
-                if multi {
-                    cells.push(Cell::from(ctx.as_str()));
-                }
-                cells.extend([
-                    Cell::from(n.name.as_str()),
-                    cpu_cell,
-                    Cell::from(format_cpu(n.cpu_req)),
-                    mem_cell,
-                    Cell::from(format_bytes(n.mem_req)),
-                    Cell::from(n.pods.to_string()),
-                ]);
-                TuiRow::new(cells)
-            })
-            .collect();
-
         let mut widths = Vec::new();
         if multi {
             widths.push(Constraint::Length(18));
@@ -2039,6 +2320,40 @@ fn render_utilization(f: &mut Frame, app: &App, area: Rect) {
             Constraint::Length(10),
             Constraint::Length(5),
         ]);
+        let col_widths = resolved_col_widths(&widths, chunks[0].width.saturating_sub(2));
+
+        let rows: Vec<TuiRow> = nodes
+            .iter()
+            .map(|(ctx, n)| {
+                let (cpu_text, cpu_style) = match n.cpu_used {
+                    Some(u) => {
+                        let (bar, col) = usage_bar(u, n.cpu_alloc, 8);
+                        (format!("{bar} {}/{}", format_cpu(u), format_cpu(n.cpu_alloc)), Style::default().fg(col))
+                    }
+                    None => (format!("- / {}", format_cpu(n.cpu_alloc)), Style::default().fg(DIM)),
+                };
+                let (mem_text, mem_style) = match n.mem_used {
+                    Some(u) => {
+                        let (bar, col) = usage_bar(u, n.mem_alloc, 8);
+                        (format!("{bar} {}/{}", format_bytes(u), format_bytes(n.mem_alloc)), Style::default().fg(col))
+                    }
+                    None => (format!("- / {}", format_bytes(n.mem_alloc)), Style::default().fg(DIM)),
+                };
+                let mut cells = Vec::new();
+                if multi {
+                    cells.push((ctx.clone(), Style::default()));
+                }
+                cells.extend([
+                    (n.name.clone(), Style::default()),
+                    (cpu_text, cpu_style),
+                    (format_cpu(n.cpu_req), Style::default()),
+                    (mem_text, mem_style),
+                    (format_bytes(n.mem_req), Style::default()),
+                    (n.pods.to_string(), Style::default()),
+                ]);
+                build_table_row(cells, &col_widths, app.table_wrap)
+            })
+            .collect();
 
         let mut state = TableState::default();
         state.select(Some(app.utilization_node_cursor.min(nodes.len().saturating_sub(1))));
@@ -2057,7 +2372,11 @@ fn render_utilization(f: &mut Frame, app: &App, area: Rect) {
     let pods_focused = app.focus == Focus::Main && app.utilization_pane == UtilizationPane::Pods;
     let pods = app.utilization_pods();
     let pods_block = Block::default()
-        .title(format!(" Pods Utilization ({}) ", pods.len()))
+        .title(format!(
+            " Pods Utilization ({}) (wrap:{}) ",
+            pods.len(),
+            if app.table_wrap { "on" } else { "off" }
+        ))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(if pods_focused { ACCENT } else { DIM }));
 
@@ -2086,10 +2405,24 @@ fn render_utilization(f: &mut Frame, app: &App, area: Rect) {
         ]);
         let header = TuiRow::new(hdr).style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
 
+        let mut widths = Vec::new();
+        if multi {
+            widths.push(Constraint::Length(18));
+        }
+        widths.extend([
+            Constraint::Length(16),
+            Constraint::Min(22),
+            Constraint::Length(10),
+            Constraint::Length(14),
+            Constraint::Length(10),
+            Constraint::Length(16),
+        ]);
+        let col_widths = resolved_col_widths(&widths, chunks[1].width.saturating_sub(2));
+
         let rows: Vec<TuiRow> = pods
             .iter()
             .map(|(ctx, p)| {
-                let cpu_used_cell = match p.cpu_used {
+                let (cpu_used_text, cpu_used_style) = match p.cpu_used {
                     Some(u) => {
                         let ref_cap = p.cpu_lim.unwrap_or(p.cpu_req);
                         let col = if ref_cap > 0.0 && u / ref_cap >= 0.9 {
@@ -2099,11 +2432,11 @@ fn render_utilization(f: &mut Frame, app: &App, area: Rect) {
                         } else {
                             Color::Green
                         };
-                        Cell::from(format_cpu(u)).style(Style::default().fg(col))
+                        (format_cpu(u), Style::default().fg(col))
                     }
-                    None => Cell::from("-").style(Style::default().fg(DIM)),
+                    None => ("-".into(), Style::default().fg(DIM)),
                 };
-                let mem_used_cell = match p.mem_used {
+                let (mem_used_text, mem_used_style) = match p.mem_used {
                     Some(u) => {
                         let ref_cap = p.mem_lim.unwrap_or(p.mem_req);
                         let col = if ref_cap > 0.0 && u / ref_cap >= 0.9 {
@@ -2113,9 +2446,9 @@ fn render_utilization(f: &mut Frame, app: &App, area: Rect) {
                         } else {
                             Color::Green
                         };
-                        Cell::from(format_bytes(u)).style(Style::default().fg(col))
+                        (format_bytes(u), Style::default().fg(col))
                     }
-                    None => Cell::from("-").style(Style::default().fg(DIM)),
+                    None => ("-".into(), Style::default().fg(DIM)),
                 };
                 let cpu_rl = format!(
                     "{}/{}",
@@ -2129,32 +2462,19 @@ fn render_utilization(f: &mut Frame, app: &App, area: Rect) {
                 );
                 let mut cells = Vec::new();
                 if multi {
-                    cells.push(Cell::from(ctx.as_str()));
+                    cells.push((ctx.clone(), Style::default()));
                 }
                 cells.extend([
-                    Cell::from(p.namespace.as_str()),
-                    Cell::from(p.name.as_str()),
-                    cpu_used_cell,
-                    Cell::from(cpu_rl),
-                    mem_used_cell,
-                    Cell::from(mem_rl),
+                    (p.namespace.clone(), Style::default()),
+                    (p.name.clone(), Style::default()),
+                    (cpu_used_text, cpu_used_style),
+                    (cpu_rl, Style::default()),
+                    (mem_used_text, mem_used_style),
+                    (mem_rl, Style::default()),
                 ]);
-                TuiRow::new(cells)
+                build_table_row(cells, &col_widths, app.table_wrap)
             })
             .collect();
-
-        let mut widths = Vec::new();
-        if multi {
-            widths.push(Constraint::Length(18));
-        }
-        widths.extend([
-            Constraint::Length(16),
-            Constraint::Min(22),
-            Constraint::Length(10),
-            Constraint::Length(14),
-            Constraint::Length(10),
-            Constraint::Length(16),
-        ]);
 
         let mut state = TableState::default();
         state.select(Some(app.utilization_pod_cursor.min(pods.len().saturating_sub(1))));
@@ -2385,6 +2705,101 @@ fn highlight_log_match(line: &str, query_lower: &str, bg: Color) -> Line<'static
     Line::from(spans)
 }
 
+fn resolved_col_widths(widths: &[Constraint], inner_width: u16) -> Vec<usize> {
+    let rect = Rect::new(0, 0, inner_width, 1);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints(widths)
+        .spacing(1)
+        .split(rect)
+        .iter()
+        .map(|r| r.width as usize)
+        .collect()
+}
+
+fn build_table_row<'a>(cells: Vec<(String, Style)>, col_widths: &[usize], wrap: bool) -> TuiRow<'a> {
+    if !wrap {
+        return TuiRow::new(
+            cells
+                .into_iter()
+                .map(|(text, style)| Cell::from(text).style(style)),
+        );
+    }
+    let mut max_h = 1u16;
+    let rendered_cells: Vec<Cell<'a>> = cells
+        .into_iter()
+        .enumerate()
+        .map(|(i, (text, style))| {
+            let w = col_widths.get(i).copied().unwrap_or(0);
+            let lines = wrap_text_lines(&text, w);
+            max_h = max_h.max(lines.len().max(1) as u16);
+            Cell::from(lines.join("\n")).style(style)
+        })
+        .collect();
+    TuiRow::new(rendered_cells).height(max_h)
+}
+
+fn truncate_left(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let skip = count - (max_chars - 1);
+    let tail: String = s.chars().skip(skip).collect();
+    format!("…{tail}")
+}
+
+fn wrap_text_lines(text: &str, width: usize) -> Vec<String> {
+    if width == 0 || text.is_empty() {
+        return vec![text.to_string()];
+    }
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        if raw.chars().count() <= width {
+            out.push(raw.to_string());
+            continue;
+        }
+        let mut line = String::new();
+        for word in raw.split_whitespace() {
+            let wlen = word.chars().count();
+            if !line.is_empty() && line.chars().count() + 1 + wlen <= width {
+                line.push(' ');
+                line.push_str(word);
+                continue;
+            }
+            if !line.is_empty() {
+                out.push(std::mem::take(&mut line));
+            }
+            if wlen <= width {
+                line = word.to_string();
+            } else {
+                let mut chars = word.chars().peekable();
+                while chars.peek().is_some() {
+                    let chunk: String = chars.by_ref().take(width).collect();
+                    if chars.peek().is_some() {
+                        out.push(chunk);
+                    } else {
+                        line = chunk;
+                    }
+                }
+            }
+        }
+        if !line.is_empty() {
+            out.push(line);
+        }
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
 fn wrapped_line_rows(s: &str, width: usize) -> usize {
     if width == 0 || s.is_empty() {
         return 1;
@@ -2449,4 +2864,26 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(popup_layout[1])[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_left_preserves_image_tag() {
+        assert_eq!(truncate_left("nginx:1.25", 20), "nginx:1.25");
+        assert_eq!(
+            truncate_left("ghcr.io/company/platform/my-service:v1.2.3", 20),
+            "…m/my-service:v1.2.3"
+        );
+        assert_eq!(truncate_left("abcdef", 1), "…");
+        assert_eq!(truncate_left("abcdef", 0), "");
+    }
+
+    #[test]
+    fn wrap_text_lines_breaks_long_unbroken_tokens() {
+        let wrapped = wrap_text_lines("ghcr.io/org/service:v1.2.3", 10);
+        assert_eq!(wrapped, vec!["ghcr.io/or", "g/service:", "v1.2.3"]);
+    }
 }

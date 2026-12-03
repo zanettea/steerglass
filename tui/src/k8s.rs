@@ -5,10 +5,10 @@ use std::time::Duration;
 use futures::{AsyncBufReadExt, StreamExt};
 use k8s_openapi::api::apps::v1::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
 use k8s_openapi::api::batch::v1::{CronJob, Job};
-use k8s_openapi::api::core::v1::{Namespace, Node, Pod, Service};
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
+use k8s_openapi::api::core::v1::{Event, Namespace, Node, Pod, Service};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta, OwnerReference};
 use kube::Client;
-use kube::api::{Api, DeleteParams, DynamicObject, ListParams, LogParams, Patch, PatchParams};
+use kube::api::{Api, DeleteParams, DynamicObject, ListParams, LogParams, Patch, PatchParams, PostParams};
 use kube::runtime::{WatchStreamExt, watcher};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
@@ -189,6 +189,16 @@ pub enum AppEvent {
         namespace: Option<String>,
         kind: KindRef,
         result: std::result::Result<String, String>,
+    },
+    ResourceEventsLoaded {
+        context: String,
+        kind: KindRef,
+        namespace: Option<String>,
+        name: String,
+        result: std::result::Result<Vec<String>, String>,
+    },
+    ClusterEventsLoaded {
+        result: std::result::Result<Vec<String>, String>,
     },
     ContainersLoaded {
         context: String,
@@ -642,6 +652,125 @@ impl Drop for DescribeTempKubeconfig {
     }
 }
 
+pub fn format_events_lines(mut items: Vec<Event>, include_object: bool) -> Vec<String> {
+    let event_ts = |e: &Event| -> String {
+        e.last_timestamp
+            .as_ref()
+            .map(|t| t.0.to_string())
+            .or_else(|| e.event_time.as_ref().map(|t| t.0.to_string()))
+            .or_else(|| e.metadata.creation_timestamp.as_ref().map(|t| t.0.to_string()))
+            .unwrap_or_default()
+    };
+    items.sort_by(|a, b| event_ts(b).cmp(&event_ts(a)));
+    if items.is_empty() {
+        return vec!["No recent events. Kubernetes keeps events for about an hour.".into()];
+    }
+    let now = chrono::Utc::now();
+    items
+        .into_iter()
+        .map(|e| {
+            let ts = event_ts(&e);
+            let age = chrono::DateTime::parse_from_rfc3339(&ts)
+                .map(|dt| {
+                    let secs = now.signed_duration_since(dt.with_timezone(&chrono::Utc)).num_seconds().max(0);
+                    if secs < 60 {
+                        format!("{secs}s")
+                    } else if secs < 3600 {
+                        format!("{}m", secs / 60)
+                    } else if secs < 86400 {
+                        format!("{}h", secs / 3600)
+                    } else {
+                        format!("{}d", secs / 86400)
+                    }
+                })
+                .unwrap_or_else(|_| "-".into());
+            let typ = e.type_.unwrap_or_else(|| "Normal".into());
+            let reason = e.reason.unwrap_or_else(|| "-".into());
+            let count = e.count.unwrap_or(1);
+            let count_tag = if count > 1 { format!(" (x{count})") } else { String::new() };
+            let src = e
+                .source
+                .and_then(|s| s.component)
+                .or(e.reporting_component)
+                .unwrap_or_default();
+            let obj_part = if include_object {
+                let kind = e.involved_object.kind.unwrap_or_default();
+                let name = e.involved_object.name.unwrap_or_default();
+                match e.involved_object.namespace.as_deref() {
+                    Some(ns) if !ns.is_empty() => format!("  {ns}/{kind}/{name}"),
+                    _ => format!("  {kind}/{name}"),
+                }
+            } else {
+                String::new()
+            };
+            let msg = e.message.unwrap_or_default().replace('\n', " ");
+            if src.is_empty() {
+                format!("{age:>4}  {typ:<7}{obj_part}  {reason}{count_tag}  {msg}")
+            } else {
+                format!("{age:>4}  {typ:<7}{obj_part}  {reason}{count_tag}  [{src}]  {msg}")
+            }
+        })
+        .collect()
+}
+
+pub fn spawn_resource_events(
+    state: Arc<AppState>,
+    context: String,
+    kind: KindRef,
+    namespace: Option<String>,
+    name: String,
+    tx: UnboundedSender<AppEvent>,
+) {
+    tokio::spawn(async move {
+        let res = async {
+            let client = state.client(&context).await?;
+            let api: Api<Event> = match namespace.as_deref() {
+                Some(ns) if !ns.is_empty() => Api::namespaced(client, ns),
+                _ => Api::all(client),
+            };
+            let lp = ListParams::default()
+                .fields(&format!("involvedObject.name={name},involvedObject.kind={}", kind.kind));
+            let list = api.list(&lp).await?;
+            Ok::<_, Error>(format_events_lines(list.items, false))
+        }
+        .await
+        .map_err(|e| e.to_string());
+        let _ = tx.send(AppEvent::ResourceEventsLoaded {
+            context,
+            kind,
+            namespace,
+            name,
+            result: res,
+        });
+    });
+}
+
+pub fn spawn_cluster_events(
+    state: Arc<AppState>,
+    contexts: Vec<String>,
+    namespace: Option<String>,
+    tx: UnboundedSender<AppEvent>,
+) {
+    tokio::spawn(async move {
+        let res = async {
+            let mut all_items: Vec<Event> = Vec::new();
+            for ctx in &contexts {
+                let client = state.client(ctx).await?;
+                let api: Api<Event> = match namespace.as_deref() {
+                    Some(ns) if !ns.is_empty() => Api::namespaced(client, ns),
+                    _ => Api::all(client),
+                };
+                let list = api.list(&ListParams::default()).await?;
+                all_items.extend(list.items);
+            }
+            Ok::<_, Error>(format_events_lines(all_items, true))
+        }
+        .await
+        .map_err(|e| e.to_string());
+        let _ = tx.send(AppEvent::ClusterEventsLoaded { result: res });
+    });
+}
+
 pub fn spawn_describe(
     state: Arc<AppState>,
     context: String,
@@ -983,6 +1112,25 @@ pub fn spawn_delete(
     });
 }
 
+pub fn is_restartable(kind: &KindRef) -> bool {
+    matches!(
+        (kind.group.as_str(), kind.kind.as_str()),
+        ("apps" | "extensions", "Deployment" | "StatefulSet" | "DaemonSet")
+            | ("argoproj.io", "Rollout")
+            | ("apps.openshift.io", "DeploymentConfig")
+            | ("apps.kruise.io", "CloneSet" | "StatefulSet" | "DaemonSet")
+            | ("serving.knative.dev", "Service")
+    )
+}
+
+pub fn restart_patch(kind: &KindRef, now: &str) -> Value {
+    if kind.group == "argoproj.io" && kind.kind == "Rollout" {
+        json!({"spec": {"restartAt": now}})
+    } else {
+        json!({"spec": {"template": {"metadata": {"annotations": {"kubectl.kubernetes.io/restartedAt": now}}}}})
+    }
+}
+
 pub fn spawn_restart(
     state: Arc<AppState>,
     context: String,
@@ -995,7 +1143,7 @@ pub fn spawn_restart(
         let res = async {
             let api = dyn_api(state.client(&context).await?, &kind, namespace.as_deref());
             let now = chrono::Utc::now().to_rfc3339();
-            let patch = json!({"spec": {"template": {"metadata": {"annotations": {"kubectl.kubernetes.io/restartedAt": now}}}}});
+            let patch = restart_patch(&kind, &now);
             api.patch(
                 &name,
                 &PatchParams {
@@ -1079,6 +1227,64 @@ pub fn spawn_cordon(
             .await?;
             let verb = if cordon { "Cordoned" } else { "Uncordoned" };
             Ok::<_, Error>(format!("{verb} node {name}"))
+        }
+        .await
+        .map_err(|e| e.to_string());
+        let _ = tx.send(AppEvent::ActionDone {
+            message: res,
+            refresh_yaml: false,
+        });
+    });
+}
+
+pub fn build_job_from_cronjob(cj: &CronJob, name: &str, namespace: &str) -> Job {
+    let tmpl = &cj.spec.job_template;
+    let tmpl_meta = tmpl.metadata.clone().unwrap_or_default();
+    let mut annotations = tmpl_meta.annotations.unwrap_or_default();
+    annotations.insert("cronjob.kubernetes.io/instantiate".into(), "manual".into());
+    let owner_references = cj.metadata.uid.as_ref().map(|uid| {
+        vec![OwnerReference {
+            api_version: "batch/v1".into(),
+            kind: "CronJob".into(),
+            name: name.to_string(),
+            uid: uid.clone(),
+            controller: Some(true),
+            block_owner_deletion: Some(true),
+        }]
+    });
+    Job {
+        metadata: ObjectMeta {
+            generate_name: Some(format!("{name}-manual-")),
+            namespace: Some(namespace.to_string()),
+            labels: tmpl_meta.labels,
+            annotations: Some(annotations),
+            owner_references,
+            ..Default::default()
+        },
+        spec: tmpl.spec.clone(),
+        status: None,
+    }
+}
+
+pub fn spawn_trigger_cronjob(
+    state: Arc<AppState>,
+    context: String,
+    namespace: String,
+    name: String,
+    tx: UnboundedSender<AppEvent>,
+) {
+    tokio::spawn(async move {
+        let res = async {
+            let client = state.client(&context).await?;
+            let cj = Api::<CronJob>::namespaced(client.clone(), &namespace)
+                .get(&name)
+                .await?;
+            let job = build_job_from_cronjob(&cj, &name, &namespace);
+            let created = Api::<Job>::namespaced(client, &namespace)
+                .create(&PostParams::default(), &job)
+                .await?;
+            let job_name = created.metadata.name.unwrap_or_else(|| format!("{name}-manual"));
+            Ok::<_, Error>(format!("Triggered CronJob {name} -> Job {job_name}"))
         }
         .await
         .map_err(|e| e.to_string());
@@ -2485,6 +2691,108 @@ mod tests {
                     }]
                 }
             })
+        );
+    }
+
+    #[test]
+    fn format_events_lines_sorts_newest_first() {
+        let e1: Event = serde_json::from_value(json!({
+            "type": "Normal",
+            "reason": "Scheduled",
+            "message": "Assigned pod",
+            "lastTimestamp": "2026-12-02T10:00:00Z"
+        }))
+        .unwrap();
+        let e2: Event = serde_json::from_value(json!({
+            "type": "Warning",
+            "reason": "BackOff",
+            "count": 4,
+            "message": "Back-off restarting failed container",
+            "source": {"component": "kubelet"},
+            "lastTimestamp": "2026-12-02T12:00:00Z"
+        }))
+        .unwrap();
+        let lines = format_events_lines(vec![e1, e2], false);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("Warning") && lines[0].contains("BackOff (x4)") && lines[0].contains("[kubelet]"));
+        assert!(lines[1].contains("Normal") && lines[1].contains("Scheduled"));
+    }
+
+    #[test]
+    fn build_job_from_cronjob_sets_template_and_owner() {
+        let cj: CronJob = serde_json::from_value(json!({
+            "metadata": {"name": "nightly", "namespace": "ops", "uid": "uid-123"},
+            "spec": {
+                "schedule": "0 0 * * *",
+                "jobTemplate": {
+                    "metadata": {"labels": {"app": "nightly"}},
+                    "spec": {
+                        "template": {
+                            "spec": {
+                                "restartPolicy": "Never",
+                                "containers": [{"name": "job", "image": "busybox"}]
+                            }
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let job = build_job_from_cronjob(&cj, "nightly", "ops");
+        assert_eq!(job.metadata.generate_name.as_deref(), Some("nightly-manual-"));
+        assert_eq!(job.metadata.namespace.as_deref(), Some("ops"));
+        assert_eq!(
+            job.metadata.annotations.as_ref().and_then(|a| a.get("cronjob.kubernetes.io/instantiate")).map(String::as_str),
+            Some("manual")
+        );
+        assert_eq!(
+            job.metadata.owner_references.as_ref().and_then(|o| o.first()).map(|o| o.uid.as_str()),
+            Some("uid-123")
+        );
+        assert!(job.spec.is_some());
+    }
+
+    #[test]
+    fn is_restartable_and_restart_patch_cover_all_supported_kinds() {
+        let mk = |group: &str, kind: &str| KindRef {
+            group: group.into(),
+            version: "v1".into(),
+            kind: kind.into(),
+            plural: String::new(),
+            namespaced: true,
+            verbs: vec![],
+        };
+        for (g, k) in [
+            ("apps", "Deployment"),
+            ("apps", "StatefulSet"),
+            ("apps", "DaemonSet"),
+            ("extensions", "Deployment"),
+            ("argoproj.io", "Rollout"),
+            ("apps.openshift.io", "DeploymentConfig"),
+            ("apps.kruise.io", "CloneSet"),
+            ("apps.kruise.io", "StatefulSet"),
+            ("apps.kruise.io", "DaemonSet"),
+            ("serving.knative.dev", "Service"),
+        ] {
+            assert!(is_restartable(&mk(g, k)), "{g}/{k} should be restartable");
+        }
+        for (g, k) in [
+            ("", "Pod"),
+            ("", "Service"),
+            ("apps", "ReplicaSet"),
+            ("batch", "Job"),
+            ("batch", "CronJob"),
+        ] {
+            assert!(!is_restartable(&mk(g, k)), "{g}/{k} should not be restartable");
+        }
+
+        let rollout_patch = restart_patch(&mk("argoproj.io", "Rollout"), "2026-12-03T12:00:00Z");
+        assert_eq!(rollout_patch["spec"]["restartAt"], "2026-12-03T12:00:00Z");
+
+        let deploy_patch = restart_patch(&mk("apps", "Deployment"), "2026-12-03T12:00:00Z");
+        assert_eq!(
+            deploy_patch["spec"]["template"]["metadata"]["annotations"]["kubectl.kubernetes.io/restartedAt"],
+            "2026-12-03T12:00:00Z"
         );
     }
 }

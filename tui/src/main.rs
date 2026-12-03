@@ -122,7 +122,16 @@ async fn run_loop(
             app.handle_event(ev);
         }
 
-        let wants_mouse = !matches!(app.modal, Modal::YamlViewer { .. } | Modal::LogsViewer { .. });
+        let wants_mouse = app.mouse_capture
+            && !matches!(
+                app.modal,
+                Modal::YamlViewer { .. }
+                    | Modal::LogsViewer { .. }
+                    | Modal::DescribeViewer { .. }
+                    | Modal::EventsViewer { .. }
+                    | Modal::RevisionHistory { .. }
+                    | Modal::Help { .. }
+            );
         if wants_mouse != mouse_captured {
             if wants_mouse {
                 execute!(terminal.backend_mut(), EnableMouseCapture)?;

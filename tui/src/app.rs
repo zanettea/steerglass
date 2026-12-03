@@ -503,6 +503,25 @@ pub enum ConfirmKind {
         name: String,
         suspend: bool,
     },
+    TriggerCronJob {
+        context: String,
+        namespace: String,
+        name: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum EventsTarget {
+    Resource {
+        context: String,
+        kind: KindRef,
+        namespace: Option<String>,
+        name: String,
+    },
+    Cluster {
+        contexts: Vec<String>,
+        namespace: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -523,7 +542,11 @@ pub enum PodPurpose {
 #[derive(Debug, Clone)]
 pub enum Modal {
     None,
-    Help { scroll: usize },
+    Help {
+        scroll: usize,
+        filter_active: bool,
+        filter_text: String,
+    },
     CommandPalette {
         query: String,
         selected: usize,
@@ -569,7 +592,22 @@ pub enum Modal {
         name: String,
         lines: Vec<String>,
         fullscreen: bool,
+        wrap: bool,
         scroll: usize,
+        search_active: bool,
+        search_text: String,
+        search_match: Option<usize>,
+        loading: bool,
+        error: Option<String>,
+    },
+    EventsViewer {
+        target: EventsTarget,
+        lines: Vec<String>,
+        fullscreen: bool,
+        wrap: bool,
+        scroll: usize,
+        filter_active: bool,
+        filter_text: String,
         search_active: bool,
         search_text: String,
         search_match: Option<usize>,
@@ -672,6 +710,7 @@ pub enum Modal {
 pub enum PaletteItem {
     Overview,
     Utilization,
+    ClusterEvents,
     Kind(KindRef),
     Context(String),
     KubeContext {
@@ -682,11 +721,16 @@ pub enum PaletteItem {
     ScanIssues,
     ReloadKubeconfig,
     Describe,
+    Events,
     Containers,
     Debug,
     ControlledPods,
     RevisionHistory,
     Resize,
+    RolloutRestart,
+    TriggerCronJob,
+    ToggleMouse,
+    ToggleWrap,
 }
 
 impl PaletteItem {
@@ -694,6 +738,7 @@ impl PaletteItem {
         match self {
             PaletteItem::Overview => "Go to Overview".into(),
             PaletteItem::Utilization => "View: Resource utilization (CPU / Memory)".into(),
+            PaletteItem::ClusterEvents => "View: Cluster events (filterable, wrappable, fullscreen)".into(),
             PaletteItem::Kind(k) => {
                 if k.group.is_empty() {
                     format!("Resource: {}", k.kind)
@@ -710,11 +755,16 @@ impl PaletteItem {
             PaletteItem::ScanIssues => "Action: Scan all resources for issues".into(),
             PaletteItem::ReloadKubeconfig => "Action: Reload kubeconfig".into(),
             PaletteItem::Describe => "Action: Describe selected resource".into(),
+            PaletteItem::Events => "Action: View events for selected resource".into(),
             PaletteItem::Containers => "Action: View pod containers".into(),
             PaletteItem::Debug => "Action: Debug container (kubectl debug)".into(),
             PaletteItem::ControlledPods => "Action: View controlled pods (Deployment/StatefulSet)".into(),
             PaletteItem::RevisionHistory => "Action: Revision history & diff (Deployment/StatefulSet/DaemonSet)".into(),
             PaletteItem::Resize => "Action: Resize pod container resources (in-place)".into(),
+            PaletteItem::RolloutRestart => "Action: Rollout restart (r)".into(),
+            PaletteItem::TriggerCronJob => "Action: Trigger CronJob (create manual Job)".into(),
+            PaletteItem::ToggleMouse => "Action: Toggle mouse capture (click/resize vs text selection)".into(),
+            PaletteItem::ToggleWrap => "Action: Toggle word wrap for tables (w)".into(),
         }
     }
 
@@ -733,14 +783,16 @@ impl PaletteItem {
     }
 
     fn exact_kind_match(&self, q: &str) -> bool {
-        if let PaletteItem::Kind(k) = self {
-            k.kind.eq_ignore_ascii_case(q)
-                || k.plural.eq_ignore_ascii_case(q)
-                || kind_short_names(&k.kind)
-                    .iter()
-                    .any(|s| s.eq_ignore_ascii_case(q))
-        } else {
-            false
+        match self {
+            PaletteItem::ClusterEvents => q.eq_ignore_ascii_case("events") || q.eq_ignore_ascii_case("ev"),
+            PaletteItem::Kind(k) => {
+                k.kind.eq_ignore_ascii_case(q)
+                    || k.plural.eq_ignore_ascii_case(q)
+                    || kind_short_names(&k.kind)
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case(q))
+            }
+            _ => false,
         }
     }
 }
@@ -759,6 +811,9 @@ pub struct App {
     pub focus: Focus,
     pub screen: Screen,
     pub overview_pane: OverviewPane,
+    pub overview_fullscreen: bool,
+    pub overview_wrap: bool,
+    pub table_wrap: bool,
     pub overview_cluster_cursor: usize,
     pub overview_issue_cursor: usize,
 
@@ -799,6 +854,7 @@ pub struct App {
     pub overview_split_pct: u16,
     pub dragging: Option<DragTarget>,
     pub term_size: (u16, u16),
+    pub mouse_capture: bool,
     pub utilization_by_ctx: BTreeMap<String, std::result::Result<k8s::ClusterUtilization, String>>,
     pub utilization_loading: HashMap<String, bool>,
     pub utilization_pane: UtilizationPane,
@@ -862,6 +918,9 @@ impl App {
             focus: Focus::Main,
             screen,
             overview_pane: OverviewPane::Clusters,
+            overview_fullscreen: false,
+            overview_wrap: true,
+            table_wrap: false,
             overview_cluster_cursor: 0,
             overview_issue_cursor: 0,
             summaries: HashMap::new(),
@@ -896,6 +955,7 @@ impl App {
             overview_split_pct: DEFAULT_OVERVIEW_SPLIT_PCT,
             dragging: None,
             term_size: (120, 40),
+            mouse_capture: true,
             utilization_by_ctx: BTreeMap::new(),
             utilization_loading: HashMap::new(),
             utilization_pane: UtilizationPane::Nodes,
@@ -1144,13 +1204,13 @@ impl App {
 
     pub fn toggle_cluster_multi(&mut self, ctx: String) {
         if let Some(pos) = self.selected_contexts.iter().position(|c| c == &ctx) {
-            if self.selected_contexts.len() > 1 {
-                self.selected_contexts.remove(pos);
-            }
+            self.selected_contexts.remove(pos);
         } else {
             self.selected_contexts.push(ctx);
         }
-        self.screen = Screen::Resources;
+        if self.screen != Screen::Overview {
+            self.screen = Screen::Resources;
+        }
         self.refresh_metadata_and_watch();
         self.save_view_state();
     }
@@ -1216,6 +1276,42 @@ impl App {
                 .then_with(|| a.issue.name.cmp(&b.issue.name))
         });
         out
+    }
+
+    pub fn overview_contexts(&self) -> Vec<&ContextInfo> {
+        let q = self.filter_text.trim().to_lowercase();
+        self.contexts
+            .iter()
+            .filter(|c| {
+                q.is_empty()
+                    || c.name.to_lowercase().contains(&q)
+                    || self
+                        .context_env(&c.name)
+                        .is_some_and(|e| e.tag().to_lowercase().contains(&q))
+            })
+            .collect()
+    }
+
+    pub fn filtered_issues(&self) -> Vec<ClusterIssue> {
+        let q = self.filter_text.trim().to_lowercase();
+        let all = self.all_issues();
+        if q.is_empty() {
+            return all;
+        }
+        all.into_iter()
+            .filter(|ci| {
+                let sev = match ci.issue.severity {
+                    crate::core::health::Severity::Error => "err error",
+                    crate::core::health::Severity::Warn => "warn warning",
+                };
+                ci.context.to_lowercase().contains(&q)
+                    || ci.issue.kind.to_lowercase().contains(&q)
+                    || ci.issue.namespace.as_deref().unwrap_or("").to_lowercase().contains(&q)
+                    || ci.issue.name.to_lowercase().contains(&q)
+                    || ci.issue.reason.to_lowercase().contains(&q)
+                    || sev.contains(&q)
+            })
+            .collect()
     }
 
     pub fn filtered_rows(&self) -> Vec<TableRow> {
@@ -1401,6 +1497,7 @@ impl App {
         let mut items = Vec::new();
         items.push(PaletteItem::Overview);
         items.push(PaletteItem::Utilization);
+        items.push(PaletteItem::ClusterEvents);
         for k in self.available_kinds() {
             items.push(PaletteItem::Kind(k));
         }
@@ -1415,11 +1512,16 @@ impl App {
         items.push(PaletteItem::ScanIssues);
         items.push(PaletteItem::ReloadKubeconfig);
         items.push(PaletteItem::Describe);
+        items.push(PaletteItem::Events);
         items.push(PaletteItem::Containers);
         items.push(PaletteItem::Debug);
         items.push(PaletteItem::ControlledPods);
         items.push(PaletteItem::RevisionHistory);
         items.push(PaletteItem::Resize);
+        items.push(PaletteItem::RolloutRestart);
+        items.push(PaletteItem::TriggerCronJob);
+        items.push(PaletteItem::ToggleMouse);
+        items.push(PaletteItem::ToggleWrap);
 
         let q = query.trim().to_lowercase();
         if !q.is_empty() {
@@ -1672,6 +1774,58 @@ impl App {
                             }
                             Err(e) => *error = Some(e),
                         }
+                    }
+                }
+            }
+            AppEvent::ResourceEventsLoaded {
+                context,
+                kind,
+                namespace,
+                name,
+                result,
+            } => {
+                if let Modal::EventsViewer {
+                    target:
+                        EventsTarget::Resource {
+                            context: mc,
+                            kind: mk,
+                            namespace: mns,
+                            name: mn,
+                        },
+                    lines,
+                    loading,
+                    error,
+                    ..
+                } = &mut self.modal
+                {
+                    if *mc == context && mk.kind == kind.kind && *mns == namespace && *mn == name {
+                        *loading = false;
+                        match result {
+                            Ok(ev_lines) => {
+                                *lines = ev_lines;
+                                *error = None;
+                            }
+                            Err(e) => *error = Some(e),
+                        }
+                    }
+                }
+            }
+            AppEvent::ClusterEventsLoaded { result } => {
+                if let Modal::EventsViewer {
+                    target: EventsTarget::Cluster { .. },
+                    lines,
+                    loading,
+                    error,
+                    ..
+                } = &mut self.modal
+                {
+                    *loading = false;
+                    match result {
+                        Ok(ev_lines) => {
+                            *lines = ev_lines;
+                            *error = None;
+                        }
+                        Err(e) => *error = Some(e),
                     }
                 }
             }
@@ -2043,12 +2197,16 @@ impl App {
                     self.table_cursor = 0;
                     self.utilization_node_cursor = 0;
                     self.utilization_pod_cursor = 0;
+                    self.overview_cluster_cursor = 0;
+                    self.overview_issue_cursor = 0;
                 }
                 KeyCode::Char(ch) => {
                     self.filter_text.push(ch);
                     self.table_cursor = 0;
                     self.utilization_node_cursor = 0;
                     self.utilization_pod_cursor = 0;
+                    self.overview_cluster_cursor = 0;
+                    self.overview_issue_cursor = 0;
                 }
                 _ => {}
             }
@@ -2063,7 +2221,11 @@ impl App {
                 return;
             }
             KeyCode::Char('?') => {
-                self.modal = Modal::Help { scroll: 0 };
+                self.modal = Modal::Help {
+                    scroll: 0,
+                    filter_active: false,
+                    filter_text: String::new(),
+                };
                 return;
             }
             KeyCode::Char('b') => {
@@ -2116,6 +2278,16 @@ impl App {
             }
             KeyCode::Char('u') => {
                 self.open_utilization();
+                return;
+            }
+            KeyCode::Char('M') => {
+                self.mouse_capture = !self.mouse_capture;
+                let msg = if self.mouse_capture {
+                    "Mouse capture ON (hold Shift to select text)"
+                } else {
+                    "Mouse capture OFF (text selectable)"
+                };
+                self.set_toast(msg, false);
                 return;
             }
             KeyCode::Char('R') | KeyCode::F(5) => {
@@ -2187,6 +2359,12 @@ impl App {
                     cv.selected += 1;
                 }
             }
+            KeyCode::PageUp if !cv.loading && !cv.containers.is_empty() => {
+                cv.selected = cv.selected.saturating_sub(15);
+            }
+            KeyCode::PageDown if !cv.loading && !cv.containers.is_empty() => {
+                cv.selected = (cv.selected + 15).min(cv.containers.len() - 1);
+            }
             KeyCode::Char('g') if !cv.loading && !cv.containers.is_empty() => {
                 cv.selected = 0;
             }
@@ -2232,6 +2410,10 @@ impl App {
                 if let Some(c) = cv.containers.get(cv.selected) {
                     open_resize = Some((cv.context.clone(), cv.namespace.clone(), cv.pod.clone(), c.name.clone()));
                 }
+            }
+            KeyCode::Char('w') => {
+                self.table_wrap = !self.table_wrap;
+                return;
             }
             KeyCode::Char('r') => {
                 cv.loading = true;
@@ -2315,6 +2497,9 @@ impl App {
                 self.refresh_utilization();
                 self.set_toast("Refreshing utilization metrics...", false);
             }
+            KeyCode::Char('w') => {
+                self.table_wrap = !self.table_wrap;
+            }
             KeyCode::Up | KeyCode::Char('k') => match self.utilization_pane {
                 UtilizationPane::Nodes => {
                     self.utilization_node_cursor = self.utilization_node_cursor.saturating_sub(1);
@@ -2341,6 +2526,28 @@ impl App {
             KeyCode::Char('g') => match self.utilization_pane {
                 UtilizationPane::Nodes => self.utilization_node_cursor = 0,
                 UtilizationPane::Pods => self.utilization_pod_cursor = 0,
+            },
+            KeyCode::PageUp => match self.utilization_pane {
+                UtilizationPane::Nodes => {
+                    self.utilization_node_cursor = self.utilization_node_cursor.saturating_sub(15);
+                }
+                UtilizationPane::Pods => {
+                    self.utilization_pod_cursor = self.utilization_pod_cursor.saturating_sub(15);
+                }
+            },
+            KeyCode::PageDown => match self.utilization_pane {
+                UtilizationPane::Nodes => {
+                    let len = self.utilization_nodes().len();
+                    if len > 0 {
+                        self.utilization_node_cursor = (self.utilization_node_cursor + 15).min(len - 1);
+                    }
+                }
+                UtilizationPane::Pods => {
+                    let len = self.utilization_pods().len();
+                    if len > 0 {
+                        self.utilization_pod_cursor = (self.utilization_pod_cursor + 15).min(len - 1);
+                    }
+                }
             },
             KeyCode::Char('G') => match self.utilization_pane {
                 UtilizationPane::Nodes => {
@@ -2385,6 +2592,14 @@ impl App {
                     self.sidebar_cursor += 1;
                 }
             }
+            KeyCode::PageUp => {
+                self.sidebar_cursor = self.sidebar_cursor.saturating_sub(10);
+            }
+            KeyCode::PageDown => {
+                if total > 0 {
+                    self.sidebar_cursor = (self.sidebar_cursor + 10).min(total - 1);
+                }
+            }
             KeyCode::Char('K') => {
                 self.move_sidebar_context(-1);
             }
@@ -2427,7 +2642,26 @@ impl App {
     }
 
     fn handle_overview_key(&mut self, key: KeyEvent) {
+        let ctx_names: Vec<String> = self.overview_contexts().into_iter().map(|c| c.name.clone()).collect();
+        let issues = self.filtered_issues();
+        if self.overview_cluster_cursor >= ctx_names.len() && !ctx_names.is_empty() {
+            self.overview_cluster_cursor = ctx_names.len() - 1;
+        }
+        if self.overview_issue_cursor >= issues.len() && !issues.is_empty() {
+            self.overview_issue_cursor = issues.len() - 1;
+        }
         match key.code {
+            KeyCode::Esc if !self.filter_text.is_empty() => {
+                self.filter_text.clear();
+                self.overview_cluster_cursor = 0;
+                self.overview_issue_cursor = 0;
+            }
+            KeyCode::Char('/') => {
+                self.filter_active = true;
+            }
+            KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.filter_active = true;
+            }
             KeyCode::Left | KeyCode::Char('h') => {
                 if self.show_sidebar {
                     self.focus = Focus::Sidebar;
@@ -2455,18 +2689,53 @@ impl App {
                 OverviewPane::Clusters => {
                     if key.modifiers.contains(KeyModifiers::SHIFT) {
                         self.move_overview_context(1);
-                    } else if self.overview_cluster_cursor + 1 < self.contexts.len() {
+                    } else if self.overview_cluster_cursor + 1 < ctx_names.len() {
                         self.overview_cluster_cursor += 1;
                     }
                 }
                 OverviewPane::Issues => {
-                    let len = self.all_issues().len();
-                    if self.overview_issue_cursor + 1 < len {
+                    if self.overview_issue_cursor + 1 < issues.len() {
                         self.overview_issue_cursor += 1;
                     }
                 }
             }
 ,
+            KeyCode::PageUp => match self.overview_pane {
+                OverviewPane::Clusters => {
+                    self.overview_cluster_cursor = self.overview_cluster_cursor.saturating_sub(10);
+                }
+                OverviewPane::Issues => {
+                    self.overview_issue_cursor = self.overview_issue_cursor.saturating_sub(10);
+                }
+            },
+            KeyCode::PageDown => match self.overview_pane {
+                OverviewPane::Clusters => {
+                    if !ctx_names.is_empty() {
+                        self.overview_cluster_cursor = (self.overview_cluster_cursor + 10).min(ctx_names.len() - 1);
+                    }
+                }
+                OverviewPane::Issues => {
+                    if !issues.is_empty() {
+                        self.overview_issue_cursor = (self.overview_issue_cursor + 10).min(issues.len() - 1);
+                    }
+                }
+            },
+            KeyCode::Home | KeyCode::Char('g') => match self.overview_pane {
+                OverviewPane::Clusters => self.overview_cluster_cursor = 0,
+                OverviewPane::Issues => self.overview_issue_cursor = 0,
+            },
+            KeyCode::End | KeyCode::Char('G') => match self.overview_pane {
+                OverviewPane::Clusters => {
+                    if !ctx_names.is_empty() {
+                        self.overview_cluster_cursor = ctx_names.len() - 1;
+                    }
+                }
+                OverviewPane::Issues => {
+                    if !issues.is_empty() {
+                        self.overview_issue_cursor = issues.len() - 1;
+                    }
+                }
+            },
             KeyCode::Char('K') => {
                 if self.overview_pane == OverviewPane::Clusters {
                     self.move_overview_context(-1);
@@ -2479,12 +2748,15 @@ impl App {
             }
             KeyCode::Enter => match self.overview_pane {
                 OverviewPane::Clusters => {
-                    if let Some(ctx) = self.contexts.get(self.overview_cluster_cursor).map(|c| c.name.clone()) {
+                    if self.selected_contexts.len() > 1 {
+                        self.screen = Screen::Resources;
+                        self.refresh_metadata_and_watch();
+                        self.save_view_state();
+                    } else if let Some(ctx) = ctx_names.get(self.overview_cluster_cursor).cloned() {
                         self.open_single_cluster(ctx);
                     }
                 }
                 OverviewPane::Issues => {
-                    let issues = self.all_issues();
                     if let Some(ci) = issues.get(self.overview_issue_cursor) {
                         let ctx = ci.context.clone();
                         let kind_name = ci.issue.kind.clone();
@@ -2508,7 +2780,7 @@ impl App {
 ,
             KeyCode::Char(' ') | KeyCode::Char('m') => {
                 if self.overview_pane == OverviewPane::Clusters {
-                    if let Some(ctx) = self.contexts.get(self.overview_cluster_cursor).map(|c| c.name.clone()) {
+                    if let Some(ctx) = ctx_names.get(self.overview_cluster_cursor).cloned() {
                         self.toggle_cluster_multi(ctx);
                     }
                 }
@@ -2516,7 +2788,7 @@ impl App {
 
             KeyCode::Char('e') => {
                 if self.overview_pane == OverviewPane::Clusters {
-                    if let Some(ctx) = self.contexts.get(self.overview_cluster_cursor).map(|c| c.name.clone()) {
+                    if let Some(ctx) = ctx_names.get(self.overview_cluster_cursor).cloned() {
                         self.open_env_picker(ctx);
                     }
                 }
@@ -2524,12 +2796,18 @@ impl App {
 
             KeyCode::Char('s') => {
                 if !self.scan_running {
-                    if let Some(ctx) = self.contexts.get(self.overview_cluster_cursor).map(|c| c.name.clone()) {
+                    if let Some(ctx) = ctx_names.get(self.overview_cluster_cursor).cloned() {
                         self.scan_running = true;
                         self.set_toast(format!("Scanning all resources in {ctx}..."), false);
                         k8s::spawn_scan(self.state.clone(), ctx, self.tx.clone());
                     }
                 }
+            }
+            KeyCode::Char('z') => {
+                self.overview_fullscreen = !self.overview_fullscreen;
+            }
+            KeyCode::Char('w') => {
+                self.overview_wrap = !self.overview_wrap;
             }
 
             KeyCode::Char('r') => {
@@ -2642,6 +2920,11 @@ impl App {
                     self.open_describe_viewer(tr.context.clone(), tr.row.namespace.clone(), tr.row.name.clone());
                 }
             }
+            KeyCode::Char('e') => {
+                if let Some(tr) = rows.get(self.table_cursor) {
+                    self.open_events_viewer(tr.context.clone(), tr.row.namespace.clone(), tr.row.name.clone());
+                }
+            }
             KeyCode::Char('x') => {
                 if let Some(tr) = rows.get(self.table_cursor) {
                     self.open_yaml_viewer(tr.context.clone(), tr.row.namespace.clone(), tr.row.name.clone(), YamlViewMode::Decoded);
@@ -2663,6 +2946,9 @@ impl App {
             }
             KeyCode::Char('F') => {
                 self.trigger_port_forward(rows.get(self.table_cursor));
+            }
+            KeyCode::Char('t') if self.active_kind.kind == "CronJob" => {
+                self.trigger_cronjob_action(rows.get(self.table_cursor));
             }
             KeyCode::Char('H') => {
                 self.trigger_revision_history(rows.get(self.table_cursor));
@@ -2703,21 +2989,8 @@ impl App {
                 }
             }
             KeyCode::Char('r') => {
-                if matches!(
-                    self.active_kind.kind.as_str(),
-                    "Deployment" | "StatefulSet" | "DaemonSet"
-                ) {
-                    if let Some(tr) = rows.get(self.table_cursor) {
-                        self.modal = Modal::Confirm {
-                            kind: ConfirmKind::Restart {
-                                context: tr.context.clone(),
-                                kind: self.active_kind.clone(),
-                                namespace: tr.row.namespace.clone(),
-                                name: tr.row.name.clone(),
-                            },
-                            typed: String::new(),
-                        };
-                    }
+                if k8s::is_restartable(&self.active_kind) {
+                    self.trigger_rollout_restart_action(rows.get(self.table_cursor));
                 } else if self.active_kind.kind == "Pod" {
                     if let Some(tr) = rows.get(self.table_cursor) {
                         let ns = tr.row.namespace.clone().unwrap_or_else(|| "default".into());
@@ -2793,6 +3066,9 @@ impl App {
                     self.trigger_controlled_pods(rows.get(self.table_cursor));
                 }
             }
+            KeyCode::Char('w') => {
+                self.table_wrap = !self.table_wrap;
+            }
 
             _ => {}
         }
@@ -2854,6 +3130,7 @@ impl App {
             name: name.clone(),
             lines: Vec::new(),
             fullscreen: false,
+            wrap: true,
             scroll: 0,
             search_active: false,
             search_text: String::new(),
@@ -2862,6 +3139,105 @@ impl App {
             error: None,
         };
         k8s::spawn_describe(self.state.clone(), context, kind, namespace, name, self.tx.clone());
+    }
+
+    fn trigger_rollout_restart_action(&mut self, row: Option<&TableRow>) {
+        if !k8s::is_restartable(&self.active_kind) {
+            self.set_toast(
+                format!("Rollout restart is not supported for {}", self.active_kind.kind),
+                true,
+            );
+            return;
+        }
+        let Some(tr) = row else {
+            self.set_toast(format!("No {} selected to restart", self.active_kind.kind), true);
+            return;
+        };
+        self.modal = Modal::Confirm {
+            kind: ConfirmKind::Restart {
+                context: tr.context.clone(),
+                kind: self.active_kind.clone(),
+                namespace: tr.row.namespace.clone(),
+                name: tr.row.name.clone(),
+            },
+            typed: String::new(),
+        };
+    }
+
+    fn trigger_cronjob_action(&mut self, row: Option<&TableRow>) {
+        if self.active_kind.kind != "CronJob" {
+            self.set_toast("Trigger is available on CronJobs", true);
+            return;
+        }
+        let Some(tr) = row else {
+            self.set_toast("No CronJob selected to trigger", true);
+            return;
+        };
+        let ns = tr.row.namespace.clone().unwrap_or_else(|| "default".into());
+        self.modal = Modal::Confirm {
+            kind: ConfirmKind::TriggerCronJob {
+                context: tr.context.clone(),
+                namespace: ns,
+                name: tr.row.name.clone(),
+            },
+            typed: String::new(),
+        };
+    }
+
+    fn open_events_viewer(
+        &mut self,
+        context: String,
+        namespace: Option<String>,
+        name: String,
+    ) {
+        let kind = self.active_kind.clone();
+        self.modal = Modal::EventsViewer {
+            target: EventsTarget::Resource {
+                context: context.clone(),
+                kind: kind.clone(),
+                namespace: namespace.clone(),
+                name: name.clone(),
+            },
+            lines: Vec::new(),
+            fullscreen: false,
+            wrap: true,
+            scroll: 0,
+            filter_active: false,
+            filter_text: String::new(),
+            search_active: false,
+            search_text: String::new(),
+            search_match: None,
+            loading: true,
+            error: None,
+        };
+        k8s::spawn_resource_events(self.state.clone(), context, kind, namespace, name, self.tx.clone());
+    }
+
+    fn open_cluster_events_viewer(&mut self) {
+        let contexts = if self.selected_contexts.is_empty() {
+            self.contexts.first().map(|c| vec![c.name.clone()]).unwrap_or_default()
+        } else {
+            self.selected_contexts.clone()
+        };
+        let namespace = self.active_namespace.clone();
+        self.modal = Modal::EventsViewer {
+            target: EventsTarget::Cluster {
+                contexts: contexts.clone(),
+                namespace: namespace.clone(),
+            },
+            lines: Vec::new(),
+            fullscreen: false,
+            wrap: true,
+            scroll: 0,
+            filter_active: false,
+            filter_text: String::new(),
+            search_active: false,
+            search_text: String::new(),
+            search_match: None,
+            loading: true,
+            error: None,
+        };
+        k8s::spawn_cluster_events(self.state.clone(), contexts, namespace, self.tx.clone());
     }
 
     fn open_debug_prompt(
@@ -3368,18 +3744,59 @@ impl App {
     fn handle_modal_key(&mut self, key: KeyEvent) {
         match &mut self.modal {
             Modal::None => {}
-            Modal::Help { scroll } => match key.code {
-                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?') | KeyCode::Char('q') => {
-                    self.modal = Modal::None;
+            Modal::Help {
+                scroll,
+                filter_active,
+                filter_text,
+            } => {
+                if *filter_active {
+                    match key.code {
+                        KeyCode::Esc => {
+                            *filter_active = false;
+                            filter_text.clear();
+                            *scroll = 0;
+                        }
+                        KeyCode::Enter => {
+                            *filter_active = false;
+                            *scroll = 0;
+                        }
+                        KeyCode::Backspace => {
+                            filter_text.pop();
+                            *scroll = 0;
+                        }
+                        KeyCode::Char(ch) => {
+                            filter_text.push(ch);
+                            *scroll = 0;
+                        }
+                        _ => {}
+                    }
+                    return;
                 }
-                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
-                KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
-                KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
-                KeyCode::PageDown => *scroll = scroll.saturating_add(10),
-                KeyCode::Char('g') => *scroll = 0,
-                KeyCode::Char('G') => *scroll = usize::MAX,
-                _ => {}
-            },
+                match key.code {
+                    KeyCode::Esc => {
+                        if !filter_text.is_empty() {
+                            filter_text.clear();
+                            *scroll = 0;
+                        } else {
+                            self.modal = Modal::None;
+                        }
+                    }
+                    KeyCode::Enter | KeyCode::Char('?') | KeyCode::Char('q') => {
+                        self.modal = Modal::None;
+                    }
+                    KeyCode::Char('/') => *filter_active = true,
+                    KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        *filter_active = true;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
+                    KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                    KeyCode::PageDown => *scroll = scroll.saturating_add(10),
+                    KeyCode::Char('g') => *scroll = 0,
+                    KeyCode::Char('G') => *scroll = usize::MAX,
+                    _ => {}
+                }
+            }
             Modal::CommandPalette { query, selected } => match key.code {
                 KeyCode::Esc => self.modal = Modal::None,
                 KeyCode::Up => *selected = selected.saturating_sub(1),
@@ -3390,6 +3807,19 @@ impl App {
                     if cur + 1 < len {
                         if let Modal::CommandPalette { selected, .. } = &mut self.modal {
                             *selected = cur + 1;
+                        }
+                    }
+                }
+                KeyCode::PageUp => {
+                    *selected = selected.saturating_sub(10);
+                }
+                KeyCode::PageDown => {
+                    let q = query.clone();
+                    let cur = *selected;
+                    let len = self.palette_items(&q).len();
+                    if len > 0 {
+                        if let Modal::CommandPalette { selected, .. } = &mut self.modal {
+                            *selected = (cur + 10).min(len - 1);
                         }
                     }
                 }
@@ -3410,9 +3840,13 @@ impl App {
                         match item {
                             PaletteItem::Overview => {
                                 self.screen = Screen::Overview;
+                                self.focus = Focus::Main;
                             }
                             PaletteItem::Utilization => {
                                 self.open_utilization();
+                            }
+                            PaletteItem::ClusterEvents => {
+                                self.open_cluster_events_viewer();
                             }
                             PaletteItem::Kind(k) => {
                                 self.active_kind = k;
@@ -3464,6 +3898,18 @@ impl App {
                                     self.set_toast("No resource selected to describe", true);
                                 }
                             }
+                            PaletteItem::Events => {
+                                let rows = self.filtered_rows();
+                                if let Some(tr) = rows.get(self.table_cursor) {
+                                    self.open_events_viewer(
+                                        tr.context.clone(),
+                                        tr.row.namespace.clone(),
+                                        tr.row.name.clone(),
+                                    );
+                                } else {
+                                    self.set_toast("No resource selected for events", true);
+                                }
+                            }
                             PaletteItem::Containers => {
                                 let rows = self.filtered_rows();
                                 self.trigger_containers(rows.get(self.table_cursor));
@@ -3500,6 +3946,30 @@ impl App {
                             PaletteItem::RevisionHistory => {
                                 let rows = self.filtered_rows();
                                 self.trigger_revision_history(rows.get(self.table_cursor));
+                            }
+                            PaletteItem::RolloutRestart => {
+                                let rows = self.filtered_rows();
+                                self.trigger_rollout_restart_action(rows.get(self.table_cursor));
+                            }
+                            PaletteItem::TriggerCronJob => {
+                                let rows = self.filtered_rows();
+                                self.trigger_cronjob_action(rows.get(self.table_cursor));
+                            }
+                            PaletteItem::ToggleMouse => {
+                                self.mouse_capture = !self.mouse_capture;
+                                let msg = if self.mouse_capture {
+                                    "Mouse capture ON (hold Shift to select text)"
+                                } else {
+                                    "Mouse capture OFF (text selectable)"
+                                };
+                                self.set_toast(msg, false);
+                            }
+                            PaletteItem::ToggleWrap => {
+                                if self.screen == Screen::Overview {
+                                    self.overview_wrap = !self.overview_wrap;
+                                } else {
+                                    self.table_wrap = !self.table_wrap;
+                                }
                             }
                         }
                     } else {
@@ -3548,6 +4018,7 @@ impl App {
                 name,
                 lines,
                 fullscreen,
+                wrap,
                 scroll,
                 search_active,
                 search_text,
@@ -3580,11 +4051,181 @@ impl App {
                     KeyCode::Char('z') => {
                         *fullscreen = !*fullscreen;
                     }
+                    KeyCode::Char('w') => {
+                        *wrap = !*wrap;
+                    }
                     KeyCode::Char('c') => {
                         let text = lines.join("\n");
                         let msg = format!("Copied {} {} describe output", kind.kind, name);
                         copy_to_clipboard(&text);
                         self.set_toast(msg, false);
+                    }
+                    _ => {}
+                }
+            }
+            Modal::EventsViewer {
+                target,
+                lines,
+                fullscreen,
+                wrap,
+                scroll,
+                filter_active,
+                filter_text,
+                search_active,
+                search_text,
+                search_match,
+                loading,
+                ..
+            } => {
+                if *filter_active {
+                    match key.code {
+                        KeyCode::Esc => {
+                            *filter_active = false;
+                            filter_text.clear();
+                            *scroll = 0;
+                        }
+                        KeyCode::Enter => {
+                            *filter_active = false;
+                            *scroll = 0;
+                        }
+                        KeyCode::Backspace => {
+                            filter_text.pop();
+                            *scroll = 0;
+                        }
+                        KeyCode::Char(ch) => {
+                            filter_text.push(ch);
+                            *scroll = 0;
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                if *search_active {
+                    match key.code {
+                        KeyCode::Esc => {
+                            *search_active = false;
+                            search_text.clear();
+                            *search_match = None;
+                        }
+                        KeyCode::Enter => {
+                            *search_active = false;
+                        }
+                        KeyCode::Backspace => {
+                            search_text.pop();
+                            let mut unused_follow = false;
+                            jump_log_search(lines, filter_text, search_text, *scroll, true, search_match, scroll, &mut unused_follow);
+                        }
+                        KeyCode::Char(ch) => {
+                            search_text.push(ch);
+                            let mut unused_follow = false;
+                            jump_log_search(lines, filter_text, search_text, *scroll, true, search_match, scroll, &mut unused_follow);
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                let fq = filter_text.trim().to_lowercase();
+                let visible_count = lines
+                    .iter()
+                    .filter(|l| fq.is_empty() || l.to_lowercase().contains(&fq))
+                    .count();
+                match key.code {
+                    KeyCode::Esc => {
+                        if !search_text.is_empty() {
+                            search_text.clear();
+                            *search_match = None;
+                        } else if !filter_text.is_empty() {
+                            filter_text.clear();
+                            *scroll = 0;
+                        } else {
+                            self.modal = Modal::None;
+                        }
+                    }
+                    KeyCode::Char('q') => self.modal = Modal::None,
+                    KeyCode::Char('/') => {
+                        *filter_active = true;
+                    }
+                    KeyCode::Char('s') => {
+                        *search_active = true;
+                    }
+                    KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        *search_active = true;
+                    }
+                    KeyCode::Char('n') if !search_text.trim().is_empty() => {
+                        let from = search_match.map(|i| i + 1).unwrap_or(*scroll);
+                        let mut unused_follow = false;
+                        jump_log_search(lines, filter_text, search_text, from, true, search_match, scroll, &mut unused_follow);
+                    }
+                    KeyCode::Char('N') if !search_text.trim().is_empty() => {
+                        let from = search_match.unwrap_or(*scroll);
+                        let mut unused_follow = false;
+                        jump_log_search(lines, filter_text, search_text, from, false, search_match, scroll, &mut unused_follow);
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if *scroll + 1 < visible_count {
+                            *scroll += 1;
+                        }
+                    }
+                    KeyCode::PageUp => *scroll = scroll.saturating_sub(20),
+                    KeyCode::PageDown => {
+                        if visible_count > 0 {
+                            *scroll = (*scroll + 20).min(visible_count - 1);
+                        }
+                    }
+                    KeyCode::Char('g') => *scroll = 0,
+                    KeyCode::Char('G') => {
+                        if visible_count > 0 {
+                            *scroll = visible_count - 1;
+                        }
+                    }
+                    KeyCode::Char('z') => {
+                        *fullscreen = !*fullscreen;
+                    }
+                    KeyCode::Char('w') => {
+                        *wrap = !*wrap;
+                    }
+                    KeyCode::Char('c') => {
+                        let filtered: Vec<&str> = lines
+                            .iter()
+                            .filter(|l| fq.is_empty() || l.to_lowercase().contains(&fq))
+                            .map(|l| l.as_str())
+                            .collect();
+                        let text = filtered.join("\n");
+                        let msg = match target {
+                            EventsTarget::Resource { kind, name, .. } => format!("Copied {} {} events", kind.kind, name),
+                            EventsTarget::Cluster { .. } => format!("Copied {} cluster events", filtered.len()),
+                        };
+                        copy_to_clipboard(&text);
+                        self.set_toast(msg, false);
+                    }
+                    KeyCode::Char('r') => {
+                        *loading = true;
+                        match target {
+                            EventsTarget::Resource {
+                                context,
+                                kind,
+                                namespace,
+                                name,
+                            } => {
+                                k8s::spawn_resource_events(
+                                    self.state.clone(),
+                                    context.clone(),
+                                    kind.clone(),
+                                    namespace.clone(),
+                                    name.clone(),
+                                    self.tx.clone(),
+                                );
+                            }
+                            EventsTarget::Cluster { contexts, namespace } => {
+                                k8s::spawn_cluster_events(
+                                    self.state.clone(),
+                                    contexts.clone(),
+                                    namespace.clone(),
+                                    self.tx.clone(),
+                                );
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -3877,12 +4518,12 @@ impl App {
                     KeyCode::Char('z') => {
                         *fullscreen = !*fullscreen;
                     }
+                    KeyCode::Char('w') => {
+                        *wrap = !*wrap;
+                    }
                     KeyCode::Char('t') => {
                         *timestamps = !*timestamps;
                         need_restart = true;
-                    }
-                    KeyCode::Char('w') => {
-                        *wrap = !*wrap;
                     }
                     KeyCode::Char('c') => {
                         if containers.len() > 1 {
@@ -4417,6 +5058,17 @@ impl App {
                 namespace,
                 name,
                 suspend,
+                self.tx.clone(),
+            ),
+            ConfirmKind::TriggerCronJob {
+                context,
+                namespace,
+                name,
+            } => k8s::spawn_trigger_cronjob(
+                self.state.clone(),
+                context,
+                namespace,
+                name,
                 self.tx.clone(),
             ),
         }
@@ -5794,6 +6446,235 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn events_viewer_opens_via_e_and_palette() {
+        let mut app = test_app();
+        app.screen = Screen::Resources;
+        app.focus = Focus::Main;
+        app.selected_contexts = vec!["ctx".into()];
+        let mut map = HashMap::new();
+        map.insert("1".into(), sample_row("1", "web-0", "default", Health::Ok, vec![]));
+        app.rows_by_ctx.insert("ctx".into(), map);
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('e')));
+        assert!(matches!(
+            app.modal,
+            Modal::EventsViewer {
+                target: EventsTarget::Resource { ref name, .. },
+                loading: true,
+                ..
+            } if name == "web-0"
+        ));
+        app.handle_event(AppEvent::ResourceEventsLoaded {
+            context: "ctx".into(),
+            kind: app.active_kind.clone(),
+            namespace: Some("default".into()),
+            name: "web-0".into(),
+            result: Ok(vec![
+                "  1m  Warning  BackOff  [kubelet]  restarting".into(),
+                "  2m  Normal   Pulled   [kubelet]  pulled image".into(),
+            ]),
+        });
+        assert!(matches!(
+            app.modal,
+            Modal::EventsViewer {
+                loading: false,
+                ref lines,
+                ..
+            } if lines.len() == 2 && lines[0].contains("BackOff")
+        ));
+
+        // Filter with '/' and toggle wrap 'w' and fullscreen 'z'
+        app.handle_key(KeyEvent::from(KeyCode::Char('/')));
+        for ch in "Warning".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        app.handle_key(KeyEvent::from(KeyCode::Char('w')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('z')));
+        assert!(matches!(
+            app.modal,
+            Modal::EventsViewer {
+                ref filter_text,
+                wrap: false,
+                fullscreen: true,
+                ..
+            } if filter_text == "Warning"
+        ));
+        // First Esc clears filter; second Esc closes EventsViewer
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(matches!(app.modal, Modal::None));
+
+        // ':events' opens ClusterEvents view directly
+        app.handle_key(KeyEvent::from(KeyCode::Char(':')));
+        for ch in "events".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(
+            app.modal,
+            Modal::EventsViewer {
+                target: EventsTarget::Cluster { .. },
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn trigger_cronjob_opens_confirm_via_t_and_palette() {
+        let mut app = test_app();
+        app.screen = Screen::Resources;
+        app.focus = Focus::Main;
+        app.selected_contexts = vec!["ctx".into()];
+        app.active_kind = KindRef {
+            group: "batch".into(),
+            version: "v1".into(),
+            kind: "CronJob".into(),
+            plural: "cronjobs".into(),
+            namespaced: true,
+            verbs: Vec::new(),
+        };
+        let mut map = HashMap::new();
+        map.insert("1".into(), sample_row("1", "nightly", "ops", Health::Ok, vec![]));
+        app.rows_by_ctx.insert("ctx".into(), map);
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('t')));
+        assert!(matches!(
+            app.modal,
+            Modal::Confirm {
+                kind: ConfirmKind::TriggerCronJob { ref name, ref namespace, .. },
+                ..
+            } if name == "nightly" && namespace == "ops"
+        ));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(matches!(app.modal, Modal::None));
+
+        app.handle_key(KeyEvent::from(KeyCode::Char(':')));
+        for ch in "trigger".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(
+            app.modal,
+            Modal::Confirm {
+                kind: ConfirmKind::TriggerCronJob { ref name, .. },
+                ..
+            } if name == "nightly"
+        ));
+    }
+
+    #[tokio::test]
+    async fn rollout_restart_opens_confirm_via_r_and_palette_for_supported_kinds() {
+        let mut app = test_app();
+        app.screen = Screen::Resources;
+        app.focus = Focus::Main;
+        app.selected_contexts = vec!["ctx".into()];
+        let mut map = HashMap::new();
+        map.insert("1".into(), sample_row("1", "web", "prod", Health::Ok, vec![]));
+        app.rows_by_ctx.insert("ctx".into(), map);
+
+        for (group, kind, plural) in [
+            ("apps", "Deployment", "deployments"),
+            ("apps", "StatefulSet", "statefulsets"),
+            ("apps", "DaemonSet", "daemonsets"),
+            ("argoproj.io", "Rollout", "rollouts"),
+            ("apps.openshift.io", "DeploymentConfig", "deploymentconfigs"),
+            ("apps.kruise.io", "CloneSet", "clonesets"),
+            ("serving.knative.dev", "Service", "services"),
+        ] {
+            app.active_kind = KindRef {
+                group: group.into(),
+                version: "v1".into(),
+                kind: kind.into(),
+                plural: plural.into(),
+                namespaced: true,
+                verbs: Vec::new(),
+            };
+            app.modal = Modal::None;
+            app.handle_key(KeyEvent::from(KeyCode::Char('r')));
+            assert!(
+                matches!(
+                    app.modal,
+                    Modal::Confirm {
+                        kind: ConfirmKind::Restart { ref name, kind: ref k, .. },
+                        ..
+                    } if name == "web" && k.kind == kind && k.group == group
+                ),
+                "pressing r should open restart confirm for {group}/{kind}"
+            );
+        }
+
+        // Command palette also triggers rollout restart for supported kinds.
+        app.modal = Modal::None;
+        app.handle_key(KeyEvent::from(KeyCode::Char(':')));
+        for ch in "rollout".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(
+            app.modal,
+            Modal::Confirm {
+                kind: ConfirmKind::Restart { ref name, .. },
+                ..
+            } if name == "web"
+        ));
+
+        // Unsupported kinds (e.g. core Service, Job, ReplicaSet) do not open restart confirm on r.
+        for (group, kind, plural) in [
+            ("", "Service", "services"),
+            ("apps", "ReplicaSet", "replicasets"),
+            ("batch", "Job", "jobs"),
+        ] {
+            app.active_kind = KindRef {
+                group: group.into(),
+                version: "v1".into(),
+                kind: kind.into(),
+                plural: plural.into(),
+                namespaced: true,
+                verbs: Vec::new(),
+            };
+            app.modal = Modal::None;
+            app.handle_key(KeyEvent::from(KeyCode::Char('r')));
+            assert!(
+                matches!(app.modal, Modal::None),
+                "pressing r should not open restart confirm for {group}/{kind}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn help_modal_filters_and_clears() {
+        let mut app = test_app();
+        app.handle_key(KeyEvent::from(KeyCode::Char('?')));
+        assert!(matches!(app.modal, Modal::Help { filter_active: false, .. }));
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('/')));
+        for ch in "cronjob".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(
+            app.modal,
+            Modal::Help {
+                filter_active: false,
+                ref filter_text,
+                ..
+            } if filter_text == "cronjob"
+        ));
+
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(matches!(
+            app.modal,
+            Modal::Help {
+                ref filter_text,
+                ..
+            } if filter_text.is_empty()
+        ));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[tokio::test]
     async fn containers_view_opens_and_launches_logs_and_shell() {
         let mut app = test_app();
         app.screen = Screen::Resources;
@@ -6314,6 +7195,7 @@ mod tests {
                 "    Image:    envoy:latest".into(),
             ],
             fullscreen: false,
+            wrap: true,
             scroll: 0,
             search_active: false,
             search_text: String::new(),
@@ -6513,6 +7395,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn overview_filters_clusters_and_issues() {
+        let mut app = test_app();
+        app.screen = Screen::Overview;
+        app.focus = Focus::Main;
+        app.issues_by_ctx.insert(
+            "ctx".into(),
+            vec![
+                crate::core::health::Issue {
+                    group: "".into(),
+                    kind: "Pod".into(),
+                    namespace: Some("default".into()),
+                    name: "api-crash".into(),
+                    reason: "CrashLoopBackOff".into(),
+                    since: Some("2026-12-02T20:20:00Z".into()),
+                    severity: crate::core::health::Severity::Error,
+                },
+                crate::core::health::Issue {
+                    group: "apps".into(),
+                    kind: "Deployment".into(),
+                    namespace: Some("ops".into()),
+                    name: "worker".into(),
+                    reason: "0/1 ready".into(),
+                    since: None,
+                    severity: crate::core::health::Severity::Warn,
+                },
+            ],
+        );
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('/')));
+        for ch in "crash".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.filtered_issues().len(), 1);
+        assert_eq!(app.filtered_issues()[0].issue.name, "api-crash");
+        assert!(app.overview_contexts().is_empty());
+
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(app.filtered_issues().len(), 2);
+        assert!(!app.overview_contexts().is_empty());
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('z')));
+        assert!(app.overview_fullscreen);
+        app.handle_key(KeyEvent::from(KeyCode::Char('w')));
+        assert!(!app.overview_wrap);
+    }
+
+    #[tokio::test]
+    async fn overview_space_multi_selects_and_enter_opens_selected() {
+        let mut app = test_app();
+        app.contexts = vec![
+            crate::core::kubeconfig::ContextInfo {
+                name: "c1".into(),
+                cluster: "c1".into(),
+                user: Some("u1".into()),
+                namespace: None,
+                source: "cfg".into(),
+                server: Some("https://c1".into()),
+                is_current: true,
+            },
+            crate::core::kubeconfig::ContextInfo {
+                name: "c2".into(),
+                cluster: "c2".into(),
+                user: Some("u2".into()),
+                namespace: None,
+                source: "cfg".into(),
+                server: Some("https://c2".into()),
+                is_current: false,
+            },
+        ];
+        app.selected_contexts = vec!["c1".into()];
+        app.screen = Screen::Overview;
+        app.focus = Focus::Main;
+        app.overview_pane = OverviewPane::Clusters;
+        app.overview_cluster_cursor = 1;
+
+        // Space toggles c2 while staying on Overview
+        app.handle_key(KeyEvent::from(KeyCode::Char(' ')));
+        assert_eq!(app.screen, Screen::Overview);
+        assert_eq!(app.selected_contexts, vec!["c1".to_string(), "c2".to_string()]);
+
+        // Space can deselect all clusters down to 0
+        app.handle_key(KeyEvent::from(KeyCode::Char(' ')));
+        app.overview_cluster_cursor = 0;
+        app.handle_key(KeyEvent::from(KeyCode::Char(' ')));
+        assert!(app.selected_contexts.is_empty());
+
+        // Re-select both and Enter opens Resources with both selected clusters
+        app.handle_key(KeyEvent::from(KeyCode::Char(' ')));
+        app.overview_cluster_cursor = 1;
+        app.handle_key(KeyEvent::from(KeyCode::Char(' ')));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.screen, Screen::Resources);
+        assert_eq!(app.selected_contexts, vec!["c1".to_string(), "c2".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn mouse_capture_defaults_on_and_toggles_with_shift_m() {
+        let mut app = test_app();
+        assert!(app.mouse_capture);
+        app.handle_key(KeyEvent::from(KeyCode::Char('M')));
+        assert!(!app.mouse_capture);
+        app.handle_key(KeyEvent::from(KeyCode::Char('M')));
+        assert!(app.mouse_capture);
+    }
+
+    #[tokio::test]
     async fn palette_matches_short_names_and_plurals() {
         let app = test_app();
 
@@ -6530,5 +7519,40 @@ mod tests {
 
         let sts = app.palette_items("sts");
         assert!(matches!(sts.first(), Some(PaletteItem::Kind(k)) if k.kind == "StatefulSet"));
+    }
+
+    #[tokio::test]
+    async fn w_toggles_table_wrap_across_table_screens_and_palette() {
+        let mut app = test_app();
+        assert!(!app.table_wrap);
+
+        app.screen = Screen::Resources;
+        app.focus = Focus::Main;
+        app.handle_key(KeyEvent::from(KeyCode::Char('w')));
+        assert!(app.table_wrap);
+
+        app.screen = Screen::Utilization;
+        app.handle_key(KeyEvent::from(KeyCode::Char('w')));
+        assert!(!app.table_wrap);
+
+        app.screen = Screen::Containers;
+        app.containers_view = Some(ContainersViewState {
+            context: "ctx".into(),
+            namespace: "default".into(),
+            pod: "web-0".into(),
+            containers: Vec::new(),
+            selected: 0,
+            loading: false,
+            error: None,
+        });
+        app.handle_key(KeyEvent::from(KeyCode::Char('w')));
+        assert!(app.table_wrap);
+
+        app.handle_key(KeyEvent::from(KeyCode::Char(':')));
+        for ch in "action wrap".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(!app.table_wrap);
     }
 }
