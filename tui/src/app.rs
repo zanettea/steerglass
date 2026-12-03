@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -478,6 +478,14 @@ pub enum PendingExternal {
 }
 
 #[derive(Debug, Clone)]
+pub struct ResourceTarget {
+    pub context: String,
+    pub kind: KindRef,
+    pub namespace: Option<String>,
+    pub name: String,
+}
+
+#[derive(Debug, Clone)]
 pub enum ConfirmKind {
     Delete {
         context: String,
@@ -486,11 +494,18 @@ pub enum ConfirmKind {
         name: String,
         is_prod: bool,
     },
+    DeleteMany {
+        items: Vec<ResourceTarget>,
+        is_prod: bool,
+    },
     Restart {
         context: String,
         kind: KindRef,
         namespace: Option<String>,
         name: String,
+    },
+    RestartMany {
+        items: Vec<ResourceTarget>,
     },
     Cordon {
         context: String,
@@ -837,6 +852,8 @@ pub struct App {
     pub synced_ctxs: HashMap<String, bool>,
     pub watch_errors: HashMap<String, String>,
     pub table_cursor: usize,
+    pub selected_rows: HashSet<(String, String)>,
+    pub selection_anchor: Option<usize>,
     pub resource_sort: ResourceSort,
 
     pub filter_active: bool,
@@ -941,6 +958,8 @@ impl App {
             synced_ctxs: HashMap::new(),
             watch_errors: HashMap::new(),
             table_cursor: 0,
+            selected_rows: HashSet::new(),
+            selection_anchor: None,
             resource_sort: ResourceSort::NameAsc,
             filter_active: false,
             filter_text: String::new(),
@@ -2832,25 +2851,39 @@ impl App {
                 }
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                self.table_cursor = self.table_cursor.saturating_sub(1);
+                if key.code == KeyCode::Up && key.modifiers.contains(KeyModifiers::SHIFT) {
+                    self.extend_row_selection(&rows, -1);
+                } else {
+                    self.clear_row_selection();
+                    self.table_cursor = self.table_cursor.saturating_sub(1);
+                }
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                if self.table_cursor + 1 < count {
-                    self.table_cursor += 1;
+                if key.code == KeyCode::Down && key.modifiers.contains(KeyModifiers::SHIFT) {
+                    self.extend_row_selection(&rows, 1);
+                } else {
+                    self.clear_row_selection();
+                    if self.table_cursor + 1 < count {
+                        self.table_cursor += 1;
+                    }
                 }
             }
             KeyCode::PageUp => {
+                self.clear_row_selection();
                 self.table_cursor = self.table_cursor.saturating_sub(15);
             }
             KeyCode::PageDown => {
+                self.clear_row_selection();
                 if count > 0 {
                     self.table_cursor = (self.table_cursor + 15).min(count - 1);
                 }
             }
             KeyCode::Char('g') => {
+                self.clear_row_selection();
                 self.table_cursor = 0;
             }
             KeyCode::Char('G') => {
+                self.clear_row_selection();
                 if count > 0 {
                     self.table_cursor = count - 1;
                 }
@@ -2859,7 +2892,9 @@ impl App {
                 self.filter_active = true;
             }
             KeyCode::Esc => {
-                if !self.filter_text.is_empty() {
+                if !self.selected_rows.is_empty() {
+                    self.clear_row_selection();
+                } else if !self.filter_text.is_empty() {
                     self.filter_text.clear();
                     self.table_cursor = 0;
                 } else if let Some(prev) = self.nav_back.take() {
@@ -2974,23 +3009,82 @@ impl App {
                 }
             }
             KeyCode::Char('D') | KeyCode::Delete => {
-                if let Some(tr) = rows.get(self.table_cursor) {
-                    let is_prod = self.context_env(&tr.context) == Some(Env::Prod);
-                    self.modal = Modal::Confirm {
-                        kind: ConfirmKind::Delete {
-                            context: tr.context.clone(),
-                            kind: self.active_kind.clone(),
-                            namespace: tr.row.namespace.clone(),
-                            name: tr.row.name.clone(),
-                            is_prod,
-                        },
-                        typed: String::new(),
-                    };
+                let targets = self.selected_or_current_rows(&rows);
+                if !targets.is_empty() {
+                    let needs_confirm: Vec<&&TableRow> = targets
+                        .iter()
+                        .filter(|tr| !is_row_non_running(&self.active_kind, &tr.row))
+                        .collect();
+                    if needs_confirm.is_empty() {
+                        let del_count = targets.len();
+                        let kind = self.active_kind.clone();
+                        for tr in targets {
+                            k8s::spawn_delete(
+                                self.state.clone(),
+                                tr.context.clone(),
+                                kind.clone(),
+                                tr.row.namespace.clone(),
+                                tr.row.name.clone(),
+                                self.tx.clone(),
+                            );
+                        }
+                        self.clear_row_selection();
+                        if del_count > 1 {
+                            self.set_toast(format!("Deleting {del_count} {}...", kind.plural), false);
+                        }
+                    } else if targets.len() == 1 {
+                        let tr = targets[0];
+                        let is_prod = self.context_env(&tr.context) == Some(Env::Prod);
+                        self.modal = Modal::Confirm {
+                            kind: ConfirmKind::Delete {
+                                context: tr.context.clone(),
+                                kind: self.active_kind.clone(),
+                                namespace: tr.row.namespace.clone(),
+                                name: tr.row.name.clone(),
+                                is_prod,
+                            },
+                            typed: String::new(),
+                        };
+                    } else {
+                        let is_prod = needs_confirm
+                            .iter()
+                            .any(|tr| self.context_env(&tr.context) == Some(Env::Prod));
+                        let items = targets
+                            .iter()
+                            .map(|tr| ResourceTarget {
+                                context: tr.context.clone(),
+                                kind: self.active_kind.clone(),
+                                namespace: tr.row.namespace.clone(),
+                                name: tr.row.name.clone(),
+                            })
+                            .collect();
+                        self.modal = Modal::Confirm {
+                            kind: ConfirmKind::DeleteMany { items, is_prod },
+                            typed: String::new(),
+                        };
+                    }
                 }
             }
             KeyCode::Char('r') => {
                 if k8s::is_restartable(&self.active_kind) {
-                    self.trigger_rollout_restart_action(rows.get(self.table_cursor));
+                    let targets = self.selected_or_current_rows(&rows);
+                    if targets.len() > 1 {
+                        let items = targets
+                            .iter()
+                            .map(|tr| ResourceTarget {
+                                context: tr.context.clone(),
+                                kind: self.active_kind.clone(),
+                                namespace: tr.row.namespace.clone(),
+                                name: tr.row.name.clone(),
+                            })
+                            .collect();
+                        self.modal = Modal::Confirm {
+                            kind: ConfirmKind::RestartMany { items },
+                            typed: String::new(),
+                        };
+                    } else {
+                        self.trigger_rollout_restart_action(rows.get(self.table_cursor));
+                    }
                 } else if self.active_kind.kind == "Pod" {
                     if let Some(tr) = rows.get(self.table_cursor) {
                         let ns = tr.row.namespace.clone().unwrap_or_else(|| "default".into());
@@ -3074,7 +3168,42 @@ impl App {
         }
     }
 
+    fn clear_row_selection(&mut self) {
+        self.selected_rows.clear();
+        self.selection_anchor = None;
+    }
+
+    fn extend_row_selection(&mut self, rows: &[TableRow], delta: isize) {
+        if rows.is_empty() {
+            return;
+        }
+        let anchor = self.selection_anchor.unwrap_or(self.table_cursor).min(rows.len() - 1);
+        self.selection_anchor = Some(anchor);
+        let next = (self.table_cursor as isize + delta).clamp(0, rows.len() as isize - 1) as usize;
+        self.table_cursor = next;
+        let lo = anchor.min(next);
+        let hi = anchor.max(next);
+        self.selected_rows.clear();
+        for tr in &rows[lo..=hi] {
+            self.selected_rows.insert((tr.context.clone(), tr.row.uid.clone()));
+        }
+    }
+
+    fn selected_or_current_rows<'a>(&self, rows: &'a [TableRow]) -> Vec<&'a TableRow> {
+        if !self.selected_rows.is_empty() {
+            let picked: Vec<&TableRow> = rows
+                .iter()
+                .filter(|tr| self.selected_rows.contains(&(tr.context.clone(), tr.row.uid.clone())))
+                .collect();
+            if !picked.is_empty() {
+                return picked;
+            }
+        }
+        rows.get(self.table_cursor).into_iter().collect()
+    }
+
     fn cycle_kind(&mut self, delta: isize) {
+        self.clear_row_selection();
         let builtins = k8s::builtin_kinds();
         let pos = builtins
             .iter()
@@ -4541,7 +4670,10 @@ impl App {
                 }
             }
             Modal::Confirm { kind, typed } => {
-                let requires_name = matches!(kind, ConfirmKind::Delete { is_prod: true, .. });
+                let requires_name = matches!(
+                    kind,
+                    ConfirmKind::Delete { is_prod: true, .. } | ConfirmKind::DeleteMany { is_prod: true, .. }
+                );
                 match key.code {
                     KeyCode::Esc => self.modal = Modal::None,
                     KeyCode::Backspace if requires_name => {
@@ -4556,10 +4688,10 @@ impl App {
                         self.execute_confirm(k);
                     }
                     KeyCode::Enter => {
-                        if let ConfirmKind::Delete { is_prod: true, name, .. } = kind {
-                            if typed != name {
-                                return;
-                            }
+                        match kind {
+                            ConfirmKind::Delete { is_prod: true, name, .. } if typed != name => return,
+                            ConfirmKind::DeleteMany { is_prod: true, .. } if typed != "DELETE" => return,
+                            _ => {}
                         }
                         let k = kind.clone();
                         self.modal = Modal::None;
@@ -5035,13 +5167,57 @@ impl App {
                 namespace,
                 name,
                 ..
-            } => k8s::spawn_delete(self.state.clone(), context, kind, namespace, name, self.tx.clone()),
+            } => {
+                self.clear_row_selection();
+                k8s::spawn_delete(self.state.clone(), context, kind, namespace, name, self.tx.clone());
+            }
+            ConfirmKind::DeleteMany { items, .. } => {
+                let count = items.len();
+                let plural = items
+                    .first()
+                    .map(|i| i.kind.plural.clone())
+                    .unwrap_or_else(|| "resources".into());
+                for item in items {
+                    k8s::spawn_delete(
+                        self.state.clone(),
+                        item.context,
+                        item.kind,
+                        item.namespace,
+                        item.name,
+                        self.tx.clone(),
+                    );
+                }
+                self.clear_row_selection();
+                self.set_toast(format!("Deleting {count} {plural}..."), false);
+            }
             ConfirmKind::Restart {
                 context,
                 kind,
                 namespace,
                 name,
-            } => k8s::spawn_restart(self.state.clone(), context, kind, namespace, name, self.tx.clone()),
+            } => {
+                self.clear_row_selection();
+                k8s::spawn_restart(self.state.clone(), context, kind, namespace, name, self.tx.clone());
+            }
+            ConfirmKind::RestartMany { items } => {
+                let count = items.len();
+                let plural = items
+                    .first()
+                    .map(|i| i.kind.plural.clone())
+                    .unwrap_or_else(|| "resources".into());
+                for item in items {
+                    k8s::spawn_restart(
+                        self.state.clone(),
+                        item.context,
+                        item.kind,
+                        item.namespace,
+                        item.name,
+                        self.tx.clone(),
+                    );
+                }
+                self.clear_row_selection();
+                self.set_toast(format!("Restarting {count} {plural}..."), false);
+            }
             ConfirmKind::Cordon {
                 context,
                 name,
@@ -5219,6 +5395,36 @@ fn sanitize_log_line(s: &str) -> String {
         }
     }
     out
+}
+
+pub fn is_row_non_running(kind: &KindRef, row: &Row) -> bool {
+    match kind.kind.as_str() {
+        "Pod" | "Job" => row
+            .cells
+            .get(1)
+            .map(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("Running"))
+            .unwrap_or(false),
+        "Deployment" | "StatefulSet" => row
+            .cells
+            .first()
+            .and_then(|s| s.split('/').next())
+            .and_then(|n| n.trim().parse::<u64>().ok())
+            .is_some_and(|ready| ready == 0),
+        "DaemonSet" | "ReplicaSet" => {
+            let current_zero = row
+                .cells
+                .get(1)
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .is_some_and(|n| n == 0);
+            let ready_zero = row
+                .cells
+                .get(2)
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .is_some_and(|n| n == 0);
+            current_zero && ready_zero
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -7554,5 +7760,75 @@ mod tests {
         }
         app.handle_key(KeyEvent::from(KeyCode::Enter));
         assert!(!app.table_wrap);
+    }
+
+    #[tokio::test]
+    async fn shift_arrow_multi_selects_and_non_running_delete_skips_confirm_in_prod() {
+        let mut app = test_app();
+        app.screen = Screen::Resources;
+        app.focus = Focus::Main;
+        app.selected_contexts = vec!["prod-cluster".into()];
+        let mut map = HashMap::new();
+        map.insert(
+            "1".into(),
+            sample_row("1", "a-done", "default", Health::Neutral, vec!["0/1".into(), "Completed".into()]),
+        );
+        map.insert(
+            "2".into(),
+            sample_row("2", "b-fail", "default", Health::Error, vec!["0/1".into(), "CrashLoopBackOff".into()]),
+        );
+        map.insert(
+            "3".into(),
+            sample_row("3", "c-run", "default", Health::Ok, vec!["1/1".into(), "Running".into()]),
+        );
+        app.rows_by_ctx.insert("prod-cluster".into(), map);
+
+        // Shift+Down selects rows 0 and 1 (both non-running).
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        assert_eq!(app.table_cursor, 1);
+        assert_eq!(app.selected_rows.len(), 2);
+
+        // Delete on only non-running rows skips confirmation even in prod!
+        app.handle_key(KeyEvent::from(KeyCode::Char('D')));
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.selected_rows.is_empty());
+
+        // Shift+Down twice selects rows 1 and 2 (includes a Running pod in prod) -> requires typing DELETE.
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        assert_eq!(app.table_cursor, 2);
+        assert_eq!(app.selected_rows.len(), 2);
+        app.handle_key(KeyEvent::from(KeyCode::Delete));
+        assert!(matches!(
+            app.modal,
+            Modal::Confirm {
+                kind: ConfirmKind::DeleteMany { is_prod: true, ref items },
+                ..
+            } if items.len() == 2
+        ));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(matches!(app.modal, Modal::None));
+
+        // Esc in table clears multi-selection.
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(app.selected_rows.is_empty());
+
+        // Single non-running Job in prod also skips confirmation.
+        app.active_kind = KindRef {
+            group: "batch".into(),
+            version: "v1".into(),
+            kind: "Job".into(),
+            plural: "jobs".into(),
+            namespaced: true,
+            verbs: vec![],
+        };
+        let mut jmap = HashMap::new();
+        jmap.insert(
+            "j1".into(),
+            sample_row("j1", "migrate", "default", Health::Ok, vec!["1/1".into(), "Complete".into()]),
+        );
+        app.rows_by_ctx.insert("prod-cluster".into(), jmap);
+        app.table_cursor = 0;
+        app.handle_key(KeyEvent::from(KeyCode::Char('D')));
+        assert!(matches!(app.modal, Modal::None));
     }
 }

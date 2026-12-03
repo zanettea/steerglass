@@ -590,8 +590,13 @@ fn render_resources(f: &mut Frame, app: &App, area: Rect) {
         .any(|c| !app.synced_ctxs.get(c).copied().unwrap_or(false));
     let sync_tag = if syncing { " [syncing...]" } else { "" };
 
+    let sel_tag = if app.selected_rows.is_empty() {
+        String::new()
+    } else {
+        format!(" [{} selected]", app.selected_rows.len())
+    };
     let title = format!(
-        " {} ({}) (wrap:{}){} ",
+        " {} ({}){sel_tag} (wrap:{}){} ",
         app.active_kind.plural,
         filtered.len(),
         if app.table_wrap { "on" } else { "off" },
@@ -689,7 +694,12 @@ fn render_resources(f: &mut Frame, app: &App, area: Rect) {
                 .map(format_age)
                 .unwrap_or_else(|| "-".into());
             cells.push((age, Style::default().fg(DIM)));
-            build_table_row(cells, &col_widths, app.table_wrap)
+            let row = build_table_row(cells, &col_widths, app.table_wrap);
+            if app.selected_rows.contains(&(tr.context.clone(), tr.row.uid.clone())) {
+                row.style(Style::default().bg(Color::Rgb(49, 46, 129)))
+            } else {
+                row
+            }
         })
         .collect();
 
@@ -775,6 +785,7 @@ fn render_modal(f: &mut Frame, app: &App) {
                 "  w            Toggle word wrap in tables (Overview, Resources, Containers, Utilization)",
                 "  A (Shift+A)  Sort by Age (newest first / oldest first / name)",
                 "  j / k / ↑ /↓ Navigate rows (g/G top/bottom, PgUp/PgDn)",
+                "  Shift+↑ / ↓  Select multiple rows in table (for bulk delete / restart)",
                 "  Enter        Containers (Pod) / Controlled Pods (Deploy, Sts, Ds, Job, CronJob) / YAML (others)",
                 "  y            View YAML (/ or Ctrl+F: search, n/N: next/prev, m: managedFields, x/i: decode/interpret, c: copy, z: full)",
                 "  H (Shift+H)  Revision history & diff (Deployment, StatefulSet, DaemonSet)",
@@ -1552,6 +1563,38 @@ fn render_modal(f: &mut Frame, app: &App) {
                     ],
                     Color::Yellow,
                 ),
+                ConfirmKind::DeleteMany { items, is_prod: true } => {
+                    let plural = items.first().map(|i| i.kind.plural.as_str()).unwrap_or("resources");
+                    (
+                        " PRODUCTION DELETE ",
+                        vec![
+                            Line::from(Span::styled(
+                                "Selection includes PRODUCTION resources!",
+                                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                            )),
+                            Line::from(format!("Delete {} {plural}?", items.len())),
+                            Line::from(""),
+                            Line::from("Type 'DELETE' and press Enter to confirm:"),
+                            Line::from(Span::styled(
+                                format!("> {typed}▌"),
+                                Style::default().fg(Color::Yellow),
+                            )),
+                        ],
+                        Color::Red,
+                    )
+                }
+                ConfirmKind::DeleteMany { items, is_prod: false } => {
+                    let plural = items.first().map(|i| i.kind.plural.as_str()).unwrap_or("resources");
+                    (
+                        " Confirm Bulk Delete ",
+                        vec![
+                            Line::from(format!("Delete {} {plural}?", items.len())),
+                            Line::from(""),
+                            Line::from("Press 'y' or Enter to confirm, Esc to cancel."),
+                        ],
+                        Color::Yellow,
+                    )
+                }
                 ConfirmKind::Restart {
                     context,
                     kind,
@@ -1566,6 +1609,18 @@ fn render_modal(f: &mut Frame, app: &App) {
                     ],
                     ACCENT,
                 ),
+                ConfirmKind::RestartMany { items } => {
+                    let plural = items.first().map(|i| i.kind.plural.as_str()).unwrap_or("resources");
+                    (
+                        " Confirm Bulk Rollout Restart ",
+                        vec![
+                            Line::from(format!("Restart {} {plural}?", items.len())),
+                            Line::from(""),
+                            Line::from("Press 'y' or Enter to confirm, Esc to cancel."),
+                        ],
+                        ACCENT,
+                    )
+                }
                 ConfirmKind::Cordon {
                     context,
                     name,
