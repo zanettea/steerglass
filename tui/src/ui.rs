@@ -634,7 +634,7 @@ fn render_resources(f: &mut Frame, app: &App, area: Rect) {
     }
     for col in &extra_cols {
         headers.push(Cell::from(*col));
-        widths.push(Constraint::Min(10));
+        widths.push(resource_col_width(col));
     }
     let age_header = match app.resource_sort {
         crate::app::ResourceSort::NameAsc => "Age",
@@ -2705,6 +2705,21 @@ fn highlight_log_match(line: &str, query_lower: &str, bg: Color) -> Line<'static
     Line::from(spans)
 }
 
+fn resource_col_width(col: &str) -> Constraint {
+    match col {
+        "Data" | "Min" | "Max" => Constraint::Length(5),
+        "Active" | "Count" => Constraint::Length(6),
+        "Ready" | "Desired" | "Current" | "Secrets" | "Suspend" => Constraint::Length(7),
+        "Replicas" | "Access" => Constraint::Length(8),
+        "Available" | "Capacity" => Constraint::Length(9),
+        "Up-to-date" => Constraint::Length(10),
+        "Completions" => Constraint::Length(11),
+        "Type" => Constraint::Length(12),
+        "Restarts" => Constraint::Length(15),
+        _ => Constraint::Min(12),
+    }
+}
+
 fn resolved_col_widths(widths: &[Constraint], inner_width: u16) -> Vec<usize> {
     let rect = Rect::new(0, 0, inner_width, 1);
     Layout::default()
@@ -2885,5 +2900,18 @@ mod tests {
     fn wrap_text_lines_breaks_long_unbroken_tokens() {
         let wrapped = wrap_text_lines("ghcr.io/org/service:v1.2.3", 10);
         assert_eq!(wrapped, vec!["ghcr.io/or", "g/service:", "v1.2.3"]);
+    }
+
+    #[test]
+    fn resource_col_width_shrinks_numeric_columns_and_expands_text_columns() {
+        assert_eq!(resource_col_width("Ready"), Constraint::Length(7));
+        assert_eq!(resource_col_width("Up-to-date"), Constraint::Length(10));
+        assert_eq!(resource_col_width("Available"), Constraint::Length(9));
+        assert_eq!(resource_col_width("Desired"), Constraint::Length(7));
+        assert_eq!(resource_col_width("Current"), Constraint::Length(7));
+        assert_eq!(resource_col_width("Data"), Constraint::Length(5));
+        assert_eq!(resource_col_width("Count"), Constraint::Length(6));
+        assert_eq!(resource_col_width("Images"), Constraint::Min(12));
+        assert_eq!(resource_col_width("Message"), Constraint::Min(12));
     }
 }
