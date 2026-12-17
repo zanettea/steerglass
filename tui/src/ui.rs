@@ -746,11 +746,13 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
                 ":/Ctrl+K Palette  / Filter  n Namespace  [/] Kind  Enter/→ Pods  y YAML  c Containers  l Logs  s Shell  X Debug  F Forward  ? Help  q Quit"
             } else if app.active_kind.kind == "Pod" {
                 ":/Ctrl+K Palette  / Filter  n Namespace  [/] Kind  Enter/c Containers  y YAML  d Describe  l Logs  s Shell  X Debug  F Forward  D/Del Delete  ? Help  q Quit"
+            } else if app.active_kind.kind == "Node" {
+                ":/Ctrl+K Palette  / Filter  u Usage  [/] Kind  Enter/y YAML  d Describe  c Cordon  s SSH  X Debug  D/Del Delete  ? Help  q Quit"
             } else {
                 ":/Ctrl+K Palette  / Filter  u Usage  A Age-sort  n Namespace  [/] Kind  Enter/y YAML  d Describe  D/Del Delete  ? Help  q Quit"
             }
         }
-        Screen::Utilization => "/ Filter  o Switch Pane  c Sort CPU  m Sort Memory  w Wrap  r Refresh  j/k Scroll  Enter Open Pod  0/Esc Overview  ? Help  q Quit",
+        Screen::Utilization => "/ Filter  o Switch Pane  c Sort CPU  m Sort Memory  s SSH (Node)  w Wrap  r Refresh  j/k Scroll  Enter Open Pod  0/Esc Overview  ? Help  q Quit",
         Screen::Containers => "j/k Select  l/Enter Logs  s Shell  d/X Debug  F Forward  w Wrap  r Refresh  Esc Back  ? Help  q Quit",
     };
 
@@ -797,7 +799,7 @@ fn render_modal(f: &mut Frame, app: &App) {
                 "  E            Edit YAML in $EDITOR (diff-patched on save; Pod resources use /resize)",
                 "  l            Pod/Workload Logs (/: filter, s/Ctrl+F: search, n/N: next/prev, f: follow, t: ts, w: wrap, c: container)",
                 "  c / C        Containers view (Pod, Deployment, StatefulSet -> l: logs, s: shell, e: resize, d/X: debug)",
-                "  s            Shell (kubectl exec -it on Pod, Deployment, StatefulSet) / Overview: full scan",
+                "  s            Shell (kubectl exec -it on Pod/Workload; SSH on Node) / Overview: full scan",
                 "  X (Shift+X)  Debug container (kubectl debug on Pod, Node, Deployment, StatefulSet)",
                 "  F (Shift+F)  Port-forward (Pod, Service, Deployment, StatefulSet)",
                 "  p / →        Navigate to controlled Pods (Deploy, Sts, Ds, Job; → for CronJob)",
@@ -2146,6 +2148,124 @@ fn render_modal(f: &mut Frame, app: &App) {
             f.render_widget(
                 Paragraph::new(Line::from(Span::styled(hint, Style::default().fg(DIM)))),
                 chunks[hint_idx],
+            );
+        }
+        Modal::SshPrompt {
+            node,
+            addresses,
+            selected,
+            custom_target,
+            user,
+            extra_args,
+            focus_field,
+            loading,
+            ..
+        } => {
+            let area = centered_rect(62, 46, f.area());
+            f.render_widget(Clear, area);
+            let title = if *loading {
+                format!(" SSH Node: {} (loading addresses…) ", truncate(node, 28))
+            } else {
+                format!(" SSH Node: {} ", truncate(node, 32))
+            };
+            let block = Block::default()
+                .title(title)
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(ACCENT));
+            let inner = block.inner(area);
+            f.render_widget(block, area);
+
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Min(4),
+                    Constraint::Length(3),
+                    Constraint::Length(3),
+                    Constraint::Length(1),
+                ])
+                .split(inner);
+
+            let mut items: Vec<ListItem> = addresses
+                .iter()
+                .map(|a| ListItem::new(format!("{}: {}", a.kind, a.address)))
+                .collect();
+            let custom_label = if *focus_field == 0 && *selected == addresses.len() {
+                format!("Custom: {custom_target}▌")
+            } else if custom_target.is_empty() {
+                "Custom target…".to_string()
+            } else {
+                format!("Custom: {custom_target}")
+            };
+            items.push(ListItem::new(custom_label));
+
+            let mut state = ListState::default();
+            state.select(Some((*selected).min(items.len().saturating_sub(1))));
+            let list_block = Block::default()
+                .title(" Target ")
+                .borders(Borders::BOTTOM)
+                .border_style(Style::default().fg(if *focus_field == 0 { ACCENT } else { DIM }));
+            let list = List::new(items).block(list_block).highlight_style(
+                Style::default()
+                    .bg(Color::Rgb(30, 41, 59))
+                    .fg(if *focus_field == 0 { ACCENT } else { Color::Gray })
+                    .add_modifier(Modifier::BOLD),
+            );
+            f.render_stateful_widget(list, chunks[0], &mut state);
+
+            let user_display = if *focus_field == 1 {
+                format!("{user}▌")
+            } else if user.is_empty() {
+                "(default)".to_string()
+            } else {
+                user.clone()
+            };
+            let user_style = if *focus_field == 1 {
+                Style::default().fg(Color::White)
+            } else if user.is_empty() {
+                Style::default().fg(DIM)
+            } else {
+                Style::default()
+            };
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(user_display, user_style))).block(
+                    Block::default()
+                        .title(" User (optional) ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(if *focus_field == 1 { ACCENT } else { DIM })),
+                ),
+                chunks[1],
+            );
+
+            let args_display = if *focus_field == 2 {
+                format!("{extra_args}▌")
+            } else if extra_args.is_empty() {
+                "(none, e.g. -p 2222)".to_string()
+            } else {
+                extra_args.clone()
+            };
+            let args_style = if *focus_field == 2 {
+                Style::default().fg(Color::White)
+            } else if extra_args.is_empty() {
+                Style::default().fg(DIM)
+            } else {
+                Style::default()
+            };
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(args_display, args_style))).block(
+                    Block::default()
+                        .title(" Extra SSH args (optional) ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(if *focus_field == 2 { ACCENT } else { DIM })),
+                ),
+                chunks[2],
+            );
+
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "↑/↓ Target  Tab Field  Enter Connect  Esc Cancel",
+                    Style::default().fg(DIM),
+                ))),
+                chunks[3],
             );
         }
         Modal::PortForwardPrompt {

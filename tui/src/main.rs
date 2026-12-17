@@ -256,6 +256,15 @@ async fn run_external(
                 Err(e) => app.set_toast(format!("Failed to launch kubectl: {e}"), true),
             }
         }
+        PendingExternal::Ssh { target, args } => {
+            let mut cmd = Command::new("ssh");
+            cmd.args(&args).arg(&target);
+            match cmd.status() {
+                Ok(status) if status.success() => {}
+                Ok(status) => app.set_toast(format!("SSH exited with {status}"), true),
+                Err(e) => app.set_toast(format!("Failed to launch ssh: {e}"), true),
+            }
+        }
         PendingExternal::Debug {
             context,
             namespace,

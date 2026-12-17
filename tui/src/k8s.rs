@@ -143,6 +143,12 @@ pub struct PodResizeContainer {
     pub mem_lim: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeAddress {
+    pub kind: String,
+    pub address: String,
+}
+
 pub enum AppEvent {
     SummaryLoaded {
         context: String,
@@ -151,6 +157,11 @@ pub enum AppEvent {
     UtilizationLoaded {
         context: String,
         result: std::result::Result<ClusterUtilization, String>,
+    },
+    NodeAddressesLoaded {
+        context: String,
+        node: String,
+        result: std::result::Result<Vec<NodeAddress>, String>,
     },
     PortForwardStarted(std::result::Result<ForwardInfo, String>),
     PortsLoaded {
@@ -2502,6 +2513,70 @@ pub fn spawn_revisions(
     });
 }
 
+/// Extract ordered SSH candidate addresses from a Kubernetes Node object.
+pub fn extract_node_addresses(node: &Node) -> Vec<NodeAddress> {
+    let mut addrs: Vec<NodeAddress> = node
+        .status
+        .as_ref()
+        .and_then(|s| s.addresses.as_ref())
+        .map(|list| {
+            list.iter()
+                .filter_map(|a| {
+                    let addr = a.address.trim();
+                    if addr.is_empty() {
+                        None
+                    } else {
+                        Some(NodeAddress {
+                            kind: a.type_.clone(),
+                            address: addr.to_string(),
+                        })
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let rank = |kind: &str| match kind {
+        "InternalIP" => 0,
+        "ExternalIP" => 1,
+        "Hostname" => 2,
+        _ => 3,
+    };
+    addrs.sort_by_key(|a| rank(&a.kind));
+
+    let mut deduped: Vec<NodeAddress> = Vec::with_capacity(addrs.len());
+    for a in addrs {
+        if !deduped.iter().any(|d| d.address == a.address) {
+            deduped.push(a);
+        }
+    }
+    deduped
+}
+
+pub fn spawn_node_addresses(
+    state: Arc<AppState>,
+    context: String,
+    node_name: String,
+    tx: UnboundedSender<AppEvent>,
+) {
+    tokio::spawn(async move {
+        let res = async {
+            let client = state.client(&context).await?;
+            let api: Api<Node> = Api::all(client);
+            let node = api.get(&node_name).await?;
+            Ok::<_, Error>(extract_node_addresses(&node))
+        }
+        .await
+        .map_err(|e| e.to_string());
+
+        let _ = tx.send(AppEvent::NodeAddressesLoaded {
+            context,
+            node: node_name,
+            result: res,
+        });
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2793,6 +2868,58 @@ mod tests {
         assert_eq!(
             deploy_patch["spec"]["template"]["metadata"]["annotations"]["kubectl.kubernetes.io/restartedAt"],
             "2026-12-03T12:00:00Z"
+        );
+    }
+
+    #[test]
+    fn extract_node_addresses_orders_and_dedups() {
+        use k8s_openapi::api::core::v1::{NodeAddress as K8sNodeAddress, NodeStatus};
+        let node = Node {
+            status: Some(NodeStatus {
+                addresses: Some(vec![
+                    K8sNodeAddress {
+                        type_: "Hostname".into(),
+                        address: "worker-1".into(),
+                    },
+                    K8sNodeAddress {
+                        type_: "ExternalIP".into(),
+                        address: "203.0.113.10".into(),
+                    },
+                    K8sNodeAddress {
+                        type_: "InternalIP".into(),
+                        address: "10.0.0.2".into(),
+                    },
+                    K8sNodeAddress {
+                        type_: "InternalDNS".into(),
+                        address: "10.0.0.2".into(),
+                    },
+                    K8sNodeAddress {
+                        type_: "ExternalDNS".into(),
+                        address: "  ".into(),
+                    },
+                ]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let got = extract_node_addresses(&node);
+        assert_eq!(
+            got,
+            vec![
+                NodeAddress {
+                    kind: "InternalIP".into(),
+                    address: "10.0.0.2".into(),
+                },
+                NodeAddress {
+                    kind: "ExternalIP".into(),
+                    address: "203.0.113.10".into(),
+                },
+                NodeAddress {
+                    kind: "Hostname".into(),
+                    address: "worker-1".into(),
+                },
+            ]
         );
     }
 }

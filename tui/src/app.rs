@@ -458,6 +458,10 @@ pub enum PendingExternal {
         pod: String,
         container: Option<String>,
     },
+    Ssh {
+        target: String,
+        args: Vec<String>,
+    },
     Debug {
         context: String,
         namespace: Option<String>,
@@ -705,6 +709,17 @@ pub enum Modal {
         containers: Vec<String>,
         selected_target: usize,
         focus_target: bool,
+    },
+    SshPrompt {
+        context: String,
+        node: String,
+        addresses: Vec<k8s::NodeAddress>,
+        selected: usize,
+        custom_target: String,
+        user: String,
+        extra_args: String,
+        focus_field: usize,
+        loading: bool,
     },
     PortForwardPrompt {
         context: String,
@@ -1989,6 +2004,44 @@ impl App {
                     }
                 }
             }
+            AppEvent::NodeAddressesLoaded {
+                context,
+                node,
+                result,
+            } => {
+                if let Modal::SshPrompt {
+                    context: mc,
+                    node: mn,
+                    addresses,
+                    selected,
+                    loading,
+                    ..
+                } = &mut self.modal
+                {
+                    if *mc == context && *mn == node {
+                        *loading = false;
+                        if let Ok(mut loaded) = result {
+                            if !loaded.iter().any(|a| a.address == node) {
+                                loaded.push(k8s::NodeAddress {
+                                    kind: "Node name".into(),
+                                    address: node,
+                                });
+                            }
+                            if !loaded.is_empty() {
+                                let prev = addresses.get(*selected).map(|a| a.address.clone());
+                                *addresses = loaded;
+                                if let Some(prev_addr) = prev {
+                                    if let Some(pos) = addresses.iter().position(|a| a.address == prev_addr) {
+                                        *selected = pos;
+                                    } else {
+                                        *selected = (*selected).min(addresses.len().saturating_sub(1));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             AppEvent::WorkloadPodsLoaded {
                 context,
                 namespace,
@@ -2576,6 +2629,13 @@ impl App {
                     self.utilization_pod_cursor = self.utilization_pods().len().saturating_sub(1);
                 }
             },
+            KeyCode::Char('s') => {
+                if self.utilization_pane == UtilizationPane::Nodes {
+                    if let Some((ctx, node)) = self.utilization_nodes().get(self.utilization_node_cursor).cloned() {
+                        self.open_ssh_prompt(ctx, node.name, None);
+                    }
+                }
+            }
             KeyCode::Enter => {
                 if self.utilization_pane == UtilizationPane::Pods {
                     if let Some((ctx, pod)) = self.utilization_pods().get(self.utilization_pod_cursor) {
@@ -3394,6 +3454,34 @@ impl App {
         }
     }
 
+    fn open_ssh_prompt(&mut self, context: String, node: String, internal_ip: Option<String>) {
+        let mut addresses = Vec::new();
+        if let Some(ip) = internal_ip.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            addresses.push(k8s::NodeAddress {
+                kind: "InternalIP".into(),
+                address: ip,
+            });
+        }
+        if !addresses.iter().any(|a| a.address == node) {
+            addresses.push(k8s::NodeAddress {
+                kind: "Node name".into(),
+                address: node.clone(),
+            });
+        }
+        self.modal = Modal::SshPrompt {
+            context: context.clone(),
+            node: node.clone(),
+            addresses,
+            selected: 0,
+            custom_target: String::new(),
+            user: String::new(),
+            extra_args: String::new(),
+            focus_field: 0,
+            loading: true,
+        };
+        k8s::spawn_node_addresses(self.state.clone(), context, node, self.tx.clone());
+    }
+
     fn open_containers_view(&mut self, context: String, namespace: String, pod: String) {
         self.modal = Modal::None;
         self.containers_view = Some(ContainersViewState {
@@ -3556,6 +3644,16 @@ impl App {
                     self.open_container_picker(tr.context.clone(), ns, tr.row.name.clone(), ContainerPurpose::Shell);
                 }
             }
+        } else if self.active_kind.kind == "Node" {
+            if let Some(tr) = row {
+                let internal_ip = tr
+                    .row
+                    .cells
+                    .get(3)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                self.open_ssh_prompt(tr.context.clone(), tr.row.name.clone(), internal_ip);
+            }
         } else if self.is_workload_with_pods() {
             if let Some(tr) = row {
                 if let Some(ns) = tr.row.namespace.clone() {
@@ -3569,7 +3667,7 @@ impl App {
                 }
             }
         } else {
-            self.set_toast("Shell is available for Pods, Deployments, and StatefulSets", true);
+            self.set_toast("Shell is available for Pods, Nodes, Deployments, and StatefulSets", true);
         }
     }
 
@@ -5067,6 +5165,81 @@ impl App {
                         image,
                         target: tgt,
                     });
+                    self.modal = Modal::None;
+                }
+                _ => {}
+            },
+            Modal::SshPrompt {
+                addresses,
+                selected,
+                custom_target,
+                user,
+                extra_args,
+                focus_field,
+                ..
+            } => match key.code {
+                KeyCode::Esc => self.modal = Modal::None,
+                KeyCode::Tab => *focus_field = (*focus_field + 1) % 3,
+                KeyCode::BackTab => *focus_field = (*focus_field + 2) % 3,
+                KeyCode::Up if *focus_field == 0 => {
+                    *selected = selected.saturating_sub(1);
+                }
+                KeyCode::Down if *focus_field == 0 => {
+                    if *selected < addresses.len() {
+                        *selected += 1;
+                    }
+                }
+                KeyCode::Char('k') if *focus_field == 0 && *selected < addresses.len() => {
+                    *selected = selected.saturating_sub(1);
+                }
+                KeyCode::Char('j') if *focus_field == 0 && *selected < addresses.len() => {
+                    if *selected < addresses.len() {
+                        *selected += 1;
+                    }
+                }
+                KeyCode::Backspace => match *focus_field {
+                    0 if *selected == addresses.len() => {
+                        custom_target.pop();
+                    }
+                    1 => {
+                        user.pop();
+                    }
+                    2 => {
+                        extra_args.pop();
+                    }
+                    _ => {}
+                },
+                KeyCode::Char(ch) => match *focus_field {
+                    0 if *selected == addresses.len() => {
+                        custom_target.push(ch);
+                    }
+                    1 => {
+                        user.push(ch);
+                    }
+                    2 => {
+                        extra_args.push(ch);
+                    }
+                    _ => {}
+                },
+                KeyCode::Enter => {
+                    let raw_target = addresses
+                        .get(*selected)
+                        .map(|a| a.address.clone())
+                        .unwrap_or_else(|| custom_target.trim().to_string());
+                    if raw_target.is_empty() {
+                        return;
+                    }
+                    let u = user.trim();
+                    let target = if !u.is_empty() && !raw_target.contains('@') {
+                        format!("{u}@{raw_target}")
+                    } else {
+                        raw_target
+                    };
+                    let args = extra_args
+                        .split_whitespace()
+                        .map(str::to_string)
+                        .collect();
+                    self.pending_external = Some(PendingExternal::Ssh { target, args });
                     self.modal = Modal::None;
                 }
                 _ => {}
@@ -7830,5 +8003,112 @@ mod tests {
         app.table_cursor = 0;
         app.handle_key(KeyEvent::from(KeyCode::Char('D')));
         assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[tokio::test]
+    async fn ssh_prompt_launches_ssh_for_node_via_shell_key() {
+        let mut app = test_app();
+        app.screen = Screen::Resources;
+        app.focus = Focus::Main;
+        app.selected_contexts = vec!["dev-ctx".into()];
+        app.active_kind = KindRef {
+            group: String::new(),
+            version: "v1".into(),
+            kind: "Node".into(),
+            plural: "nodes".into(),
+            namespaced: false,
+            verbs: vec![],
+        };
+        let mut node_map = HashMap::new();
+        let mut node_row = sample_row(
+            "n1",
+            "worker-1",
+            "",
+            Health::Ok,
+            vec!["Ready", "worker", "v1.35.0", "10.0.0.2"],
+        );
+        node_row.namespace = None;
+        node_map.insert("n1".into(), node_row);
+        app.rows_by_ctx.insert("dev-ctx".into(), node_map);
+
+        // Pressing 's' on a Node opens SshPrompt seeded with InternalIP and Node name.
+        app.handle_key(KeyEvent::from(KeyCode::Char('s')));
+        assert!(matches!(
+            app.modal,
+            Modal::SshPrompt {
+                ref node,
+                ref addresses,
+                loading: true,
+                ..
+            } if node == "worker-1"
+                && addresses.len() == 2
+                && addresses[0].address == "10.0.0.2"
+                && addresses[1].address == "worker-1"
+        ));
+
+        // NodeAddressesLoaded updates addresses while preserving selection.
+        app.handle_event(AppEvent::NodeAddressesLoaded {
+            context: "dev-ctx".into(),
+            node: "worker-1".into(),
+            result: Ok(vec![
+                k8s::NodeAddress {
+                    kind: "InternalIP".into(),
+                    address: "10.0.0.2".into(),
+                },
+                k8s::NodeAddress {
+                    kind: "ExternalIP".into(),
+                    address: "203.0.113.10".into(),
+                },
+            ]),
+        });
+        assert!(matches!(
+            app.modal,
+            Modal::SshPrompt {
+                ref addresses,
+                loading: false,
+                ..
+            } if addresses.len() == 3 && addresses[1].address == "203.0.113.10"
+        ));
+
+        // Tab to User, type "ubuntu", Tab to Extra args, type "-p 2222", Enter -> PendingExternal::Ssh.
+        app.handle_key(KeyEvent::from(KeyCode::Tab));
+        for ch in "ubuntu".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Tab));
+        for ch in "-p 2222".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(app.modal, Modal::None));
+        assert!(matches!(
+            app.pending_external,
+            Some(PendingExternal::Ssh { ref target, ref args })
+                if target == "ubuntu@10.0.0.2" && args == &vec!["-p".to_string(), "2222".to_string()]
+        ));
+
+        // Also works from Utilization -> Nodes pane with 's'.
+        app.pending_external = None;
+        app.screen = Screen::Utilization;
+        app.utilization_pane = UtilizationPane::Nodes;
+        app.handle_event(AppEvent::UtilizationLoaded {
+            context: "dev-ctx".into(),
+            result: Ok(k8s::ClusterUtilization {
+                nodes: vec![k8s::NodeUsageEntry {
+                    name: "worker-1".into(),
+                    cpu_used: Some(0.5),
+                    cpu_req: 0.25,
+                    cpu_alloc: 2.0,
+                    mem_used: Some(1024.0),
+                    mem_req: 512.0,
+                    mem_alloc: 4096.0,
+                    pods: 3,
+                }],
+                pods: vec![],
+                metrics_available: true,
+            }),
+        });
+        app.handle_key(KeyEvent::from(KeyCode::Char('s')));
+        assert!(matches!(app.modal, Modal::SshPrompt { ref node, .. } if node == "worker-1"));
     }
 }
